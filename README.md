@@ -122,6 +122,6 @@ Without `MONGO_URI`, development API data is stored locally in `data/futapulse.j
 
 Signed-in students with a completed profile may publish campus events without a banner. Exact duplicates (title, venue, category, start time, end time, and event activity) are blocked; close matches are shown so the author can inspect them before confirming that the event is distinct. An edited event is excluded from its own comparison. Event edits are restricted to the account that created the event; legacy events without verified ownership remain read-only.
 
-Draft events are not included in public event or trending feeds. Authenticated event-list requests may retrieve only the requesting user's own drafts.
+Draft events are not included in public event or trending feeds. Authenticated event-list requests may retrieve only the requesting user's own drafts. The editor autosaves on field blur and keeps the device copy if a sync fails; retries with the same event request ID update the existing draft using its current revision. After **Save draft** succeeds, the app opens the organizer's Drafts list.
 
 MongoDB transaction integration coverage is opt-in. Set `FUTAPULSE_TEST_MONGO_URI` to a disposable database on a MongoDB replica set, then run `npm run test:integration`. The test verifies concurrent event edit conflicts and that publishing an event durably writes and processes its notification outbox intent. It is skipped when the variable is unset; do not point it at production data.

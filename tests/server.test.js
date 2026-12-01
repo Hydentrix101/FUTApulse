@@ -1756,17 +1756,30 @@ test("event creation retries reuse the original event after a lost response", as
   const draftRetryResponse = await fetch(`${baseUrl}/api/events`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ ...payload, expectedRevision: firstEvent.revision, activity: "Updated details after draft sync retry" })
+    body: JSON.stringify({ ...payload, activity: "Updated details after draft sync retry" })
   });
   assert.equal(draftRetryResponse.status, 201);
   const draftRetryEvent = (await draftRetryResponse.json()).event;
   assert.equal(draftRetryEvent.id, firstEvent.id);
   assert.equal(draftRetryEvent.activity, "Updated details after draft sync retry");
+  assert.equal(draftRetryEvent.revision, firstEvent.revision + 1);
+
+  const staleRetryResponse = await fetch(`${baseUrl}/api/events`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ...payload,
+      expectedRevision: firstEvent.revision,
+      activity: "Stale retry must not overwrite the latest draft"
+    })
+  });
+  assert.equal(staleRetryResponse.status, 409);
+  assert.equal((await staleRetryResponse.json()).code, "EVENT_VERSION_CONFLICT");
 
   const publishResponse = await fetch(`${baseUrl}/api/events`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ ...payload, expectedRevision: draftRetryEvent.revision, status: "Published", activity: "Updated details after draft sync retry" })
+    body: JSON.stringify({ ...payload, status: "Published", activity: "Updated details after draft sync retry" })
   });
   assert.equal(publishResponse.status, 201);
   assert.equal((await publishResponse.json()).event.id, firstEvent.id);

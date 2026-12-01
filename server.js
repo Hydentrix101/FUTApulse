@@ -4947,7 +4947,7 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
       return response.status(400).json({ error: `Unsupported event field(s): ${unsupportedFields.join(", ")}.` });
     }
     const { allowSimilar, ...eventPayload } = payload;
-    const expectedRevision = eventPayload.expectedRevision;
+    let expectedRevision = eventPayload.expectedRevision;
     delete eventPayload.expectedRevision;
     if (expectedRevision !== undefined && !isValidEventRevision(expectedRevision)) {
       return response.status(400).json({ error: "Expected event revision must be a positive whole number." });
@@ -4985,10 +4985,7 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
       if (existing.clientRequestFingerprint === fingerprint) {
         return response.json({ event: toPublicEvent(existing), similarEvents: [] });
       }
-      return response.status(428).json({
-        code: "EVENT_VERSION_REQUIRED",
-        error: "Reload the saved draft before changing it so the latest revision can be protected."
-      });
+      expectedRevision = isValidEventRevision(existing.revision) ? existing.revision : 1;
     }
     const now = new Date().toISOString();
     let event = {
@@ -5053,6 +5050,9 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
       return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
+    }
+    if (error.code === "EVENT_VERSION_CONFLICT") {
+      return response.status(409).json({ code: error.code, error: error.message });
     }
     if (error.code === "EVENT_BANNER_STORAGE_UNAVAILABLE") {
       return response.status(503).json({ error: error.message });

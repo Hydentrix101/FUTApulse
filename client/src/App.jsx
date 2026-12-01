@@ -3116,6 +3116,7 @@ function FutaPulseApp() {
         : [...current, resultEvent])
       setEventDuplicateState({ code: '', matches: [] })
       setEventEditor(null)
+      if (resultEvent.status === 'Draft') setOrganizerTab('drafts')
       const hasAdvisoryMatches = Array.isArray(response.similarEvents) && response.similarEvents.length > 0
       notify(resultEvent.status === 'Published'
         ? hasAdvisoryMatches ? 'Event published. Review the similar-event note in your organizer feed.' : 'Event published to campus feed!'
