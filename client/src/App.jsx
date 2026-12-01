@@ -43,6 +43,7 @@ const FUTAPULSE_ADMIN_EMAIL = 'immanuelidowu1@gmail.com'
 const HANDLED_NOTIFICATION_STORAGE_KEY = 'futapulse-handled-notification-ids'
 const EVENT_LIST_PAGE_SIZE = 12
 const SERVER_EVENT_PAGE_SIZE = 30
+const EVENT_FEED_REFRESH_INTERVAL_MS = 60_000
 const MAX_CACHED_EVENTS = 40
 const MAX_EVENT_CACHE_CHARACTERS = 360_000
 const EVENT_VIEW_THRESHOLDS = Array.from({ length: 101 }, (_, index) => index / 100)
@@ -1558,7 +1559,7 @@ function FutaPulseApp() {
         refreshing = false
       }
     }
-    const timer = window.setInterval(refreshFeed, 15_000)
+    const timer = window.setInterval(refreshFeed, EVENT_FEED_REFRESH_INTERVAL_MS)
     return () => {
       cancelled = true
       window.clearInterval(timer)
