@@ -23,7 +23,6 @@ const {
   parseCampusDateTime,
   eventEndDate,
   isWithinEventDisplayWindow,
-  eventAudienceMatchesLevel,
   isNotificationProfileEligible,
   isAllowedWebPushEndpoint,
   isTransientPushFailure,
@@ -181,7 +180,7 @@ test("notification scheduling interprets campus-local timestamps as WAT and pres
   ]);
 });
 
-test("events without an explicit end use the WAT 11:59 PM boundary and custom labels target all levels", () => {
+test("events without an explicit end use the WAT 11:59 PM boundary", () => {
   const event = {
     date: "2026-10-25T10:00:00Z",
     startTime: "2026-10-25T10:00:00Z",
@@ -194,8 +193,6 @@ test("events without an explicit end use the WAT 11:59 PM boundary and custom la
   assert.equal(isWithinEventDisplayWindow(event, end.getTime()), false);
   assert.equal(isWithinEventDisplayWindow({ date: "2026-10-25T10:00:00Z" }, end.getTime() - 1), true,
     "legacy date-only starts still receive an effective end time");
-  assert.equal(eventAudienceMatchesLevel(event, "500"), true);
-
   const manuallyEnded = { ...event, manuallyEndedAt: "2026-10-25T12:00:00Z" };
   assert.equal(eventEndDate(manuallyEnded).toISOString(), "2026-10-25T12:00:00.000Z");
   assert.equal(isWithinEventDisplayWindow(manuallyEnded, Date.parse("2026-10-25T12:00:00Z")), false);
@@ -2171,6 +2168,28 @@ test("optional end-time publishing, custom audience labels, and organizer event 
     assert.equal(viewerFeed.status, 200);
     assert.ok((await viewerFeed.json()).events.some((event) => event.id === createdEvent.id),
       "custom audience label events must be visible to students outside the selected level");
+
+    const levelSpecificEventResponse = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        title: "Event Studio audience visibility test",
+        category: "social",
+        activity: "Visible to every campus student",
+        date: new Date(start.getTime() + 5 * 60_000).toISOString(),
+        startTime: new Date(start.getTime() + 5 * 60_000).toISOString(),
+        venue: "Second Test Hall",
+        audience: ["100"],
+        status: "Published",
+        allowSimilar: true
+      })
+    });
+    assert.equal(levelSpecificEventResponse.status, 201);
+    const levelSpecificEvent = (await levelSpecificEventResponse.json()).event;
+    const levelFilteredFeed = await fetch(`${baseUrl}/api/events?level=500`, { headers: viewerHeaders });
+    assert.equal(levelFilteredFeed.status, 200);
+    assert.ok((await levelFilteredFeed.json()).events.some((event) => event.id === levelSpecificEvent.id),
+      "target audience levels are descriptive only and never hide events from other levels");
 
     const duplicateResponse = await fetch(`${baseUrl}/api/events`, {
       method: "POST",

@@ -569,18 +569,6 @@ function isPublicRecapVisible(event, now = Date.now()) {
     && now - publishedAt <= 30 * 60_000;
 }
 
-function eventAudienceMatchesLevel(event, level) {
-  if (isPublicRecapVisible(event) || !level) return true;
-  if (String(event?.audienceLabel || "").trim()) return true;
-  const normalizeAudienceLevel = (value) => String(value).trim().toLowerCase().replace(/^(\d+)\s*l$/, "$1");
-  const rawAudience = Array.isArray(event?.audience)
-    ? event.audience
-    : String(event?.audience || "").split(",");
-  const audience = rawAudience.map(normalizeAudienceLevel);
-  if (audience.length === 0 || audience.includes("") || audience.some((item) => ["all", "all levels", "all students", "everyone"].includes(item))) return true;
-  return audience.includes(normalizeAudienceLevel(level));
-}
-
 function toPublicEvent(event, viewerId = "") {
   const {
     attendeeUserIds = [],
@@ -4460,7 +4448,6 @@ app.get("/api/events", async (request, response) => {
     if (request.query.cursor !== undefined && !cursor) {
       return response.status(400).json({ error: "Event page cursor is invalid. Refresh the feed and try again." });
     }
-    const level = request.query.level;
     const category = request.query.category;
     if (category && category !== "all" && !ALLOWED_CATEGORIES.has(String(category))) {
       return response.status(400).json({ error: "Choose a supported event category." });
@@ -4472,7 +4459,6 @@ app.get("/api/events", async (request, response) => {
     });
     const storedEvents = page.events;
     let events = storedEvents.filter((event) => isEventVisibleToFeed(event, viewerId));
-    if (level) events = events.filter((event) => eventAudienceMatchesLevel(event, level));
     if (category && category !== "all") events = events.filter((event) => event.category === category);
     const hotEligibleUserCount = await getHotEligibleUserCount(database);
     events = events.map((event) => withHotStatus(event, hotEligibleUserCount));
@@ -6620,7 +6606,6 @@ module.exports = {
   parseCampusDateTime,
   eventEndDate,
   isWithinEventDisplayWindow,
-  eventAudienceMatchesLevel,
   isNotificationProfileEligible,
   isAllowedWebPushEndpoint,
   isTransientPushFailure,

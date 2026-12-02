@@ -11,7 +11,7 @@ import AdSlot from './components/AdSlot'
 import BrandHeart from './components/BrandHeart'
 import AppTour from './components/AppTour'
 import { API_BASE_URL, SOCKET_BASE_URL } from './config/api'
-import { isPublicRecapVisible, matchesProfileAudience } from './utils/eventVisibility'
+import { isPublicRecapVisible } from './utils/eventVisibility'
 import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from './utils/campusTime'
 import { getFacultyLogoPath } from './utils/faculties'
 import { io } from 'socket.io-client'
@@ -1695,20 +1695,20 @@ function FutaPulseApp() {
     [events, feedClock],
   )
   const rankedHotEvents = useMemo(() => publishedEvents
-    .filter((event) => event.isHot === true && matchesProfileAudience(event, profile))
+    .filter((event) => event.isHot === true)
     .sort((first, second) => Number(second.hotRsvpPercentage || 0) - Number(first.hotRsvpPercentage || 0)
       || Number(second.rsvpCount ?? second.turnoutCount) - Number(first.rsvpCount ?? first.turnoutCount)
-      || (Date.parse(getStartTime(first) || '') || 0) - (Date.parse(getStartTime(second) || '') || 0)), [publishedEvents, profile])
+      || (Date.parse(getStartTime(first) || '') || 0) - (Date.parse(getStartTime(second) || '') || 0)), [publishedEvents])
   const hotEvent = rankedHotEvents[0] || null
   const hotEvents = rankedHotEvents.slice(1)
   const homeCategories = useMemo(() => CATEGORY_DATA.map((category) => ({
     ...category,
-    events: publishedEvents.filter((event) => event.category === category.id && matchesProfileAudience(event, profile)),
-  })), [publishedEvents, profile])
+    events: publishedEvents.filter((event) => event.category === category.id),
+  })), [publishedEvents])
   const hotEventCount = rankedHotEvents.length
   const expandedFeedEventCount = expandedHomeCategory === 'hot'
     ? rankedHotEvents.length
-    : publishedEvents.filter((event) => (expandedHomeCategory === 'all' || event.category === expandedHomeCategory) && matchesProfileAudience(event, profile)).length
+    : publishedEvents.filter((event) => expandedHomeCategory === 'all' || event.category === expandedHomeCategory).length
   const hotCarouselKey = [hotEvent ? getEventId(hotEvent) : '', ...hotEvents.map(getEventId)].join('|')
 
   useEffect(() => {
@@ -2659,14 +2659,13 @@ function FutaPulseApp() {
     }
     return publishedEvents
       .filter((event) => {
-        if (!matchesProfileAudience(event, profile)) return false
         const { title, organizer } = getFields(event)
         return keywords.every((word) => title.includes(word) || organizer.includes(word))
       })
       .sort((first, second) => getMatchPriority(first) - getMatchPriority(second)
         || Number(Boolean(second.isHot)) - Number(Boolean(first.isHot))
         || Number(second.hotRsvpPercentage || 0) - Number(first.hotRsvpPercentage || 0))
-  }, [publishedEvents, deferredSearch, profile])
+  }, [publishedEvents, deferredSearch])
 
   const remindedEvents = useMemo(() => publishedEvents.filter((event) => {
     const id = String(getEventId(event))
@@ -3386,7 +3385,7 @@ function FutaPulseApp() {
                     {(() => {
                       const listedEvents = expandedHomeCategory === 'hot'
                         ? rankedHotEvents
-                        : publishedEvents.filter((event) => (expandedHomeCategory === 'all' || event.category === expandedHomeCategory) && matchesProfileAudience(event, profile))
+                        : publishedEvents.filter((event) => expandedHomeCategory === 'all' || event.category === expandedHomeCategory)
                       const notificationEvent = events.find((event) => String(getEventId(event)) === notificationFeedEventId)
                       const fullEvents = notificationEvent && !listedEvents.some((event) => String(getEventId(event)) === notificationFeedEventId)
                         ? [notificationEvent, ...listedEvents]

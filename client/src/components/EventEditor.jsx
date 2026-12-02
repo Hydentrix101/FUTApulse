@@ -677,10 +677,10 @@ function EventEditor({
               ))}
             </div>
           )}
-          <fieldset className="audience-levels"><legend>Target audience levels</legend>{[['all', 'All levels'], ['100', '100'], ['200', '200'], ['300', '300'], ['400', '400'], ['500', '500']].map(([value, label]) => <label key={value}><input type="checkbox" checked={form.audience.includes(value)} onChange={(eventChange) => update('audience', eventChange.target.checked ? [...form.audience.filter((level) => level !== 'all' && value !== 'all'), value] : form.audience.filter((level) => level !== value))} /> {label}</label>)}</fieldset>
+          <fieldset className="audience-levels"><legend>Intended audience levels</legend>{[['all', 'All levels'], ['100', '100'], ['200', '200'], ['300', '300'], ['400', '400'], ['500', '500']].map(([value, label]) => <label key={value}><input type="checkbox" checked={form.audience.includes(value)} onChange={(eventChange) => update('audience', eventChange.target.checked ? [...form.audience.filter((level) => level !== 'all' && value !== 'all'), value] : form.audience.filter((level) => level !== value))} /> {label}</label>)}</fieldset>
           <label htmlFor="event-audience-label">Custom audience badge <span className="optional-field-label">Optional</span></label>
           <input id="event-audience-label" value={form.audienceLabel || ''} onChange={(eventChange) => update('audienceLabel', eventChange.target.value)} maxLength={48} placeholder="e.g. FUTA Freshers" aria-describedby="event-audience-label-help" />
-          <small id="event-audience-label-help" className="profile-edit-limit">This text appears on the event card and makes the event visible to all student levels.</small>
+          <small id="event-audience-label-help" className="profile-edit-limit">This text appears as the event card’s audience badge. All students can view every event.</small>
           </section>
           {draftSaved && !publishedAtOpen && <p className="event-draft-status" role="status">Recovery copy saved on this device. Choose Save draft to store it to your account.</p>}
           {duplicateState?.matches?.length > 0 && (
