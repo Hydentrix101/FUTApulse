@@ -1824,6 +1824,28 @@ test("event creation retries reuse the original event after a lost response", as
   const ownerEvents = await fetch(`${baseUrl}/api/events`, { headers });
   const matchingEvents = (await ownerEvents.json()).events.filter((event) => event.title === payload.title);
   assert.equal(matchingEvents.length, 1);
+
+  const directPublishStart = new Date(Date.now() + 2 * 86400000);
+  const directPublishPayload = {
+    ...payload,
+    clientRequestId: "event-direct-publish-123456789",
+    title: "Publish directly without a draft",
+    status: "Published",
+    date: directPublishStart.toISOString(),
+    startTime: directPublishStart.toISOString(),
+    endTime: new Date(directPublishStart.getTime() + 3600000).toISOString()
+  };
+  const directPublishResponse = await fetch(`${baseUrl}/api/events`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(directPublishPayload)
+  });
+  assert.equal(directPublishResponse.status, 201);
+  const directPublishedEvent = (await directPublishResponse.json()).event;
+  assert.equal(directPublishedEvent.status, "Published",
+    "a new event can be published to the feed without first creating a server draft");
+  const directEventFeed = await fetch(`${baseUrl}/api/events`, { headers });
+  assert.equal((await directEventFeed.json()).events.filter((event) => event.id === directPublishedEvent.id).length, 1);
 });
 
 test("event edits enforce allowlisted fields, revision conflicts, shared validation, and cursor pages", async () => {

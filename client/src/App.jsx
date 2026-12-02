@@ -2985,50 +2985,6 @@ function FutaPulseApp() {
       : `Saved ${label} reminder. Background push is ready on this device.`, 'success')
   }
 
-  const autosaveEventDraft = async (eventData, banner) => {
-    if (!profile || !session?.token) throw new Error('Sign in and complete your profile to save an event draft.')
-    const editing = Boolean(eventData.id)
-    const startAt = eventData.date ? parseCampusDateTime(eventData.date) : null
-    const endAt = eventData.endDateTime ? parseCampusDateTime(eventData.endDateTime) : null
-    const validStart = Boolean(startAt && Number.isFinite(startAt.getTime()))
-    const validEnd = Boolean(endAt && Number.isFinite(endAt.getTime()))
-    const payload = {
-      title: eventData.title || '',
-      category: eventData.category || '',
-      activity: eventData.activity || '',
-      date: validStart ? startAt.toISOString() : '',
-      startTime: validStart ? startAt.toISOString() : '',
-      endTime: validEnd ? endAt.toISOString() : '',
-      venue: eventData.venue || '',
-      banner: banner || eventData.banner || eventData.bannerImages?.[0] || '',
-      bannerImages: Array.isArray(eventData.bannerImages) ? eventData.bannerImages : [],
-      audience: eventData.audience?.length ? eventData.audience : ['all'],
-      audienceLabel: eventData.audienceLabel || '',
-      venueLandmark: eventData.venueLandmark || '',
-      meetingUrl: eventData.meetingUrl || '',
-      infoUrl: eventData.infoUrl || '',
-      requiresCustomRegistration: eventData.requiresCustomRegistration === true,
-      registrationFields: Array.isArray(eventData.registrationFields) ? eventData.registrationFields : [],
-      status: 'Draft',
-      ...(eventData.clientRequestId ? { clientRequestId: eventData.clientRequestId } : {}),
-      ...(editing ? { expectedRevision: eventData.revision } : {}),
-    }
-    const response = await apiRequest(`/api/events${editing ? `/${encodeURIComponent(eventData.id)}` : ''}`, {
-      method: editing ? 'PATCH' : 'POST',
-      body: JSON.stringify(payload),
-    }, session.token)
-    const resultEvent = response.event
-    if (!resultEvent?.id) throw new Error('The server did not confirm the saved draft. It remains saved on this device; retry when your connection is stable.')
-    const savedId = String(getEventId(resultEvent))
-    eventFeedAppliedVersionRef.current = ++eventFeedRequestVersionRef.current
-    setEvents((current) => current.some((item) => String(getEventId(item)) === savedId)
-      ? current.map((item) => String(getEventId(item)) === savedId
-        ? { ...item, ...resultEvent, isGoing: item.isGoing, isHyped: item.isHyped, isReminded: item.isReminded }
-        : item)
-      : [...current, resultEvent])
-    return resultEvent
-  }
-
   const deleteOwnedEvent = async (event) => {
     const eventId = String(getEventId(event) || '')
     if (!eventId || !session?.token) return
@@ -4273,7 +4229,6 @@ function FutaPulseApp() {
           onClearDuplicates={() => setEventDuplicateState({ code: '', matches: [] })}
           onOpenDuplicate={(event) => setDetailEvent(event)}
           onClose={() => { setEventEditor(null); setEventDuplicateState({ code: '', matches: [] }) }}
-          onAutoSave={autosaveEventDraft}
           onSave={saveEvent}
         /></Suspense>
       )}

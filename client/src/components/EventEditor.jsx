@@ -274,7 +274,6 @@ function EventEditor({
   onClearDuplicates,
   onOpenDuplicate,
   onClose,
-  onAutoSave,
   onSave,
 }) {
   const draftKey = `futapulse-event-editor-draft:${owner}:${event.id || 'new'}`
@@ -302,8 +301,8 @@ function EventEditor({
       ? {
         ...initial,
         ...savedDraft,
-        id: event.id || savedDraft.id || '',
-        revision: Math.max(Number(event.revision) || 0, Number(savedDraft.revision) || 0, Number(initial.revision) || 0, 1),
+        id: event.id || '',
+        revision: event.revision,
         clientRequestId: initial.clientRequestId,
       }
       : initial
@@ -320,15 +319,8 @@ function EventEditor({
   useEffect(() => { bannerRef.current = banner }, [banner])
   const [error, setError] = useState('')
   const [draftSaved, setDraftSaved] = useState(false)
-  const [draftSyncing, setDraftSyncing] = useState(false)
-  const [draftSyncError, setDraftSyncError] = useState('')
   const [bannerProcessing, setBannerProcessing] = useState(false)
   const hasEditedRef = useRef(Boolean(event.id || form.title || form.category || form.activity || form.date || form.venue || form.meetingUrl || form.infoUrl || form.banner))
-  const onAutoSaveRef = useRef(onAutoSave)
-  const draftSyncOnReconnectRef = useRef(null)
-  const draftSyncQueueRef = useRef(Promise.resolve())
-  const draftSyncCountRef = useRef(0)
-  useEffect(() => { onAutoSaveRef.current = onAutoSave }, [onAutoSave])
   const persistLocalDraft = useCallback((draftForm = formRef.current, draftBanner = bannerRef.current) => {
     if (publishedAtOpen || !hasEditedRef.current) return false
     const snapshot = {
@@ -340,16 +332,14 @@ function EventEditor({
     const serialized = JSON.stringify(snapshot)
     if (serialized.length > MAX_LOCAL_DRAFT_CHARACTERS) {
       setDraftSaved(false)
-      setDraftSyncError('')
       setError('This draft is too large to save on this device. Use a smaller banner image.')
       return false
     }
     const saved = safeSetStored(draftKey, serialized)
     setDraftSaved(saved)
     if (saved) {
-      setDraftSyncError('')
+      setError('')
     } else {
-      setDraftSyncError('')
       setError('This draft could not be autosaved on this device. Check available browser storage.')
     }
     return saved
@@ -396,87 +386,8 @@ function EventEditor({
   }
   const saveDraftOnBlur = (event) => {
     if (event.relatedTarget?.type === 'submit') return
-    if (publishedAtOpen || !hasEditedRef.current) return
-    const currentForm = formRef.current
-    const currentBanner = bannerRef.current || currentForm.banner || ''
-    const snapshot = {
-      ...currentForm,
-      status: 'Draft',
-      banner: currentBanner,
-      bannerImages: Array.isArray(currentForm.bannerImages) ? currentForm.bannerImages : (currentBanner ? [currentBanner] : []),
-    }
-    persistLocalDraft(snapshot, currentBanner)
-    const registrationError = getRegistrationConfigurationError(snapshot, registrationOptionsText)
-    if (registrationError) {
-      setDraftSyncing(false)
-      setDraftSyncError('Finish the custom registration fields before syncing this draft.')
-      return
-    }
-    const startDateTime = snapshot.date && snapshot.startClock ? `${snapshot.date}T${snapshot.startClock}` : ''
-    const endDateTime = snapshot.endDateTime && snapshot.endClock ? `${snapshot.endDateTime}T${snapshot.endClock}` : ''
-    draftSyncCountRef.current += 1
-    setDraftSyncing(true)
-    const sync = draftSyncQueueRef.current
-      .catch(() => undefined)
-      .then(() => onAutoSaveRef.current({
-        ...snapshot,
-        id: snapshot.id || formRef.current.id || '',
-        revision: formRef.current.revision || snapshot.revision,
-        date: startDateTime,
-        endDateTime,
-      }, currentBanner))
-    draftSyncQueueRef.current = sync
-    void sync.then((saved) => {
-      if (!saved?.id) return
-      const currentImages = formRef.current.bannerImages || []
-      const serverImages = Array.isArray(saved.bannerImages) ? saved.bannerImages : snapshot.bannerImages
-      const imagesUnchanged = currentImages.length === snapshot.bannerImages.length
-        && currentImages.every((image, index) => image === snapshot.bannerImages[index])
-      const syncedSnapshot = {
-        ...snapshot,
-        id: saved.id,
-        revision: saved.revision,
-        updatedAt: saved.updatedAt,
-        ...(imagesUnchanged ? { banner: serverImages[0] || '', bannerImages: serverImages } : {}),
-      }
-      safeSetStored(draftKey, JSON.stringify(syncedSnapshot))
-      formRef.current = {
-        ...formRef.current,
-        id: formRef.current.id || saved.id,
-        revision: saved.revision,
-        updatedAt: saved.updatedAt,
-        ...(imagesUnchanged ? { banner: serverImages[0] || '', bannerImages: serverImages } : {}),
-      }
-      if (imagesUnchanged) {
-        bannerRef.current = serverImages[0] || ''
-        setBanner(serverImages[0] || '')
-      }
-      setDraftSaved(true)
-      setError('')
-      setForm((current) => ({
-        ...current,
-        id: current.id || saved.id,
-        revision: saved.revision,
-        updatedAt: saved.updatedAt,
-        ...(imagesUnchanged ? { banner: serverImages[0] || '', bannerImages: serverImages } : {}),
-      }))
-      setDraftSyncError('')
-    }).catch((saveError) => {
-      setError('')
-      setDraftSyncError(saveError.message || 'Draft saved on this device; server sync will retry.')
-    }).finally(() => {
-      draftSyncCountRef.current = Math.max(0, draftSyncCountRef.current - 1)
-      if (!draftSyncCountRef.current) setDraftSyncing(false)
-    })
+    persistLocalDraft(formRef.current, bannerRef.current)
   }
-  useEffect(() => {
-    draftSyncOnReconnectRef.current = saveDraftOnBlur
-  })
-  useEffect(() => {
-    const retryDraftSync = () => draftSyncOnReconnectRef.current?.({ relatedTarget: null })
-    window.addEventListener('online', retryDraftSync)
-    return () => window.removeEventListener('online', retryDraftSync)
-  }, [])
   const createSavePayload = (status, allowSimilar = false, sourceForm = form) => {
     const startDateTime = sourceForm.date && sourceForm.startClock ? `${sourceForm.date}T${sourceForm.startClock}` : ''
     const endDateTime = sourceForm.endDateTime && sourceForm.endClock ? `${sourceForm.endDateTime}T${sourceForm.endClock}` : ''
@@ -504,16 +415,13 @@ function EventEditor({
         const saved = safeSetStored(draftKey, serialized)
         setDraftSaved(saved)
         if (saved) {
-          setDraftSyncError('')
           setError('')
         } else {
-          setDraftSyncError('')
           setError('This draft could not be autosaved on this device. Check available browser storage.')
         }
       } catch (saveError) {
         console.error('Unable to autosave this event draft locally.', saveError)
         setDraftSaved(false)
-        setDraftSyncError('')
         setError('This draft could not be autosaved on this device. Check available browser storage.')
       }
     }
@@ -533,39 +441,9 @@ function EventEditor({
     }
   }, [draftKey, publishedAtOpen, persistLocalDraft])
 
-  const closeEditor = async () => {
+  const closeEditor = () => {
     if (!publishedAtOpen && hasEditedRef.current) {
-      await draftSyncQueueRef.current.catch(() => undefined)
-      const currentForm = formRef.current
-      const currentBanner = bannerRef.current || currentForm.banner || ''
-      persistLocalDraft(currentForm, currentBanner)
-      const startDateTime = currentForm.date && currentForm.startClock ? `${currentForm.date}T${currentForm.startClock}` : ''
-      const endDateTime = currentForm.endDateTime && currentForm.endClock ? `${currentForm.endDateTime}T${currentForm.endClock}` : ''
-      try {
-        const saved = await onAutoSaveRef.current({ ...currentForm, date: startDateTime, endDateTime, status: 'Draft' }, currentBanner)
-        if (saved?.id) {
-          const savedImages = Array.isArray(saved.bannerImages) ? saved.bannerImages : currentForm.bannerImages || []
-          const syncedDraft = {
-            ...currentForm,
-            id: saved.id,
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-            status: 'Draft',
-            banner: savedImages[0] || currentBanner,
-            bannerImages: savedImages,
-          }
-          formRef.current = syncedDraft
-          setForm((current) => ({
-            ...current,
-            id: current.id || saved.id,
-            revision: saved.revision,
-            updatedAt: saved.updatedAt,
-          }))
-          safeSetStored(draftKey, JSON.stringify(syncedDraft))
-        }
-      } catch (saveError) {
-        setDraftSyncError(saveError.message || 'Draft saved on this device; server sync will retry.')
-      }
+      persistLocalDraft(formRef.current, bannerRef.current)
     }
     onClose()
   }
@@ -578,7 +456,6 @@ function EventEditor({
       if (registrationError) throw new Error(registrationError)
       if (bannerProcessing) throw new Error('Wait for the event banners to finish preparing before publishing.')
       const status = eventSubmit.nativeEvent.submitter?.dataset.status || 'Published'
-      if (!publishedAtOpen) await draftSyncQueueRef.current.catch(() => undefined)
       const submitForm = formRef.current
       const submitBanner = bannerRef.current || banner
       const startDateTime = submitForm.date && submitForm.startClock ? `${submitForm.date}T${submitForm.startClock}` : ''
@@ -609,7 +486,6 @@ function EventEditor({
     try {
       const registrationError = getRegistrationConfigurationError(formRef.current, registrationOptionsText)
       if (registrationError) throw new Error(registrationError)
-      await draftSyncQueueRef.current.catch(() => undefined)
       const draftForm = formRef.current
       const draftBanner = bannerRef.current || banner
       persistLocalDraft({ ...draftForm, status: 'Draft', banner: draftBanner, bannerImages: draftForm.bannerImages || [] }, draftBanner)
@@ -806,8 +682,7 @@ function EventEditor({
           <input id="event-audience-label" value={form.audienceLabel || ''} onChange={(eventChange) => update('audienceLabel', eventChange.target.value)} maxLength={48} placeholder="e.g. FUTA Freshers" aria-describedby="event-audience-label-help" />
           <small id="event-audience-label-help" className="profile-edit-limit">This text appears on the event card and makes the event visible to all student levels.</small>
           </section>
-          {draftSaved && !publishedAtOpen && <p className="event-draft-status" role="status">{draftSyncing ? 'Saving draft…' : draftSyncError ? 'Draft saved on this device; server sync will retry.' : 'Draft saved automatically.'}</p>}
-          {draftSyncError && <p className="form-error" role="status">{draftSyncError}</p>}
+          {draftSaved && !publishedAtOpen && <p className="event-draft-status" role="status">Recovery copy saved on this device. Choose Save draft to store it to your account.</p>}
           {duplicateState?.matches?.length > 0 && (
             <section className={`event-duplicate-notice ${duplicateState.code === 'DUPLICATE_EVENT' ? 'is-blocked' : 'is-advisory'}`} role="alert">
               <strong>{duplicateState.code === 'DUPLICATE_EVENT' ? 'This event is already posted.' : 'A similar event was found.'}</strong>
@@ -824,7 +699,6 @@ function EventEditor({
               </div>
               {duplicateState.code === 'POSSIBLE_DUPLICATE' && (
                 <button type="button" className="setup-submit event-duplicate-confirm" disabled={saving || bannerProcessing} onClick={async () => {
-                  await draftSyncQueueRef.current.catch(() => undefined)
                   const latestForm = formRef.current
                   const saved = await onSave(createSavePayload('Published', true, latestForm), bannerRef.current || banner)
                   if (saved) {
