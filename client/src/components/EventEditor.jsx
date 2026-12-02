@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CalendarDays, Clock3, Sparkles, X } from 'lucide-react'
+import { CalendarDays, ChevronLeft, Clock3, Sparkles } from 'lucide-react'
 import { formatCampusDateTime, getCampusDateTimeParts, parseCampusDateTime } from '../utils/campusTime'
 
 const MAX_LOCAL_DRAFT_CHARACTERS = 3_500_000
@@ -30,7 +30,7 @@ function createClientRequestId() {
 }
 
 function createEmptyEvent() {
-  return { id: '', title: '', category: '', activity: '', date: '', startClock: '', endDateTime: '', endClock: '', venue: '', venueLandmark: '', meetingUrl: '', infoUrl: '', audience: [], status: 'Draft', banner: '', bannerImages: [], requiresCustomRegistration: false, registrationFields: [], turnoutCount: 0, turnoutBreakdown: [] }
+  return { id: '', title: '', category: '', activity: '', date: '', startClock: '', endDateTime: '', endClock: '', endTimeEnabled: false, venue: '', venueLandmark: '', meetingUrl: '', infoUrl: '', audience: [], audienceLabel: '', status: 'Draft', banner: '', bannerImages: [], requiresCustomRegistration: false, registrationFields: [], turnoutCount: 0, turnoutBreakdown: [] }
 }
 
 function createRegistrationField(index) {
@@ -295,6 +295,7 @@ function EventEditor({
       startClock: start.time,
       endDateTime: end.date,
       endClock: end.time,
+      endTimeEnabled: Boolean(end.date || end.time),
     }
     if (publishedAtOpen) return initial
     return savedDraft && typeof savedDraft === 'object'
@@ -582,8 +583,11 @@ function EventEditor({
       const submitBanner = bannerRef.current || banner
       const startDateTime = submitForm.date && submitForm.startClock ? `${submitForm.date}T${submitForm.startClock}` : ''
       const endDateTime = submitForm.endDateTime && submitForm.endClock ? `${submitForm.endDateTime}T${submitForm.endClock}` : ''
-      if (status === 'Published' && (!startDateTime || !endDateTime)) throw new Error('Choose both the event start and end date and time.')
-      if (status === 'Published' && parseCampusDateTime(endDateTime)?.getTime() <= parseCampusDateTime(startDateTime)?.getTime()) {
+      if (status === 'Published' && !startDateTime) throw new Error('Choose the event start date and time.')
+      if (status === 'Published' && submitForm.endTimeEnabled && (!submitForm.endDateTime || !submitForm.endClock)) {
+        throw new Error('Choose both the end date and time, or turn off the end-time option.')
+      }
+      if (status === 'Published' && endDateTime && parseCampusDateTime(endDateTime)?.getTime() <= parseCampusDateTime(startDateTime)?.getTime()) {
         throw new Error('The event end time must be later than the start time.')
       }
       persistLocalDraft({ ...submitForm, status: 'Draft', banner: submitBanner, bannerImages: submitForm.bannerImages || [] }, submitBanner)
@@ -620,23 +624,48 @@ function EventEditor({
   }
 
   return (
-    <div className="sheet-backdrop" role="presentation" onMouseDown={(eventClick) => { if (eventClick.target === eventClick.currentTarget) void closeEditor() }}>
-      <section className="event-creation-panel glass-panel" role="dialog" aria-modal="true" aria-labelledby="event-editor-title">
-        <button type="button" className="sheet-close" aria-label="Close event creation" onClick={() => { void closeEditor() }}><X size={18} /></button>
-        <span className="eyebrow-label">EVENT STUDIO</span>
-        <h2 id="event-editor-title">{form.id ? 'Edit campus event' : 'Create a campus event'}</h2>
-        <form className="profile-form" onSubmit={submit} onBlur={saveDraftOnBlur}>
-          <label htmlFor="event-title">Event title</label><input id="event-title" value={form.title} onChange={(eventChange) => update('title', eventChange.target.value)} placeholder="Name your event" required />
-          <label htmlFor="event-category">Category</label><select id="event-category" value={form.category} onChange={(eventChange) => update('category', eventChange.target.value)} required><option value="">Select category</option>{categories.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select>
-          <label htmlFor="event-activity">Event activity</label><textarea id="event-activity" rows={3} value={form.activity} onChange={(eventChange) => update('activity', eventChange.target.value)} placeholder="What should students expect?" required />
-          <label htmlFor="event-date">Start date</label><EventDateField id="event-date" label="Start date" value={form.date} onChange={(value) => update('date', value)} required={form.status !== 'Draft'} />
-          <TimeWheelPicker label="Start time" value={form.startClock} onChange={(value) => update('startClock', value)} />
-          <label htmlFor="event-end-date">End date</label><EventDateField id="event-end-date" label="End date" value={form.endDateTime} onChange={(value) => update('endDateTime', value)} required={form.status !== 'Draft'} />
-          <TimeWheelPicker label="End time" value={form.endClock} onChange={(value) => update('endClock', value)} />
+    <div className="event-studio-view">
+      <section className="event-studio-shell" role="dialog" aria-modal="true" aria-labelledby="event-editor-title">
+        <header className="event-studio-header">
+          <button type="button" className="event-studio-back" aria-label="Back" onClick={() => { void closeEditor() }}><ChevronLeft size={22} /> <span>Back</span></button>
+          <div><span className="eyebrow-label">{form.id ? 'EDITING EVENT' : 'NEW CAMPUS EVENT'}</span><h2 id="event-editor-title">Event Studio</h2></div>
+        </header>
+        <form className="profile-form event-studio-form" onSubmit={submit} onBlur={saveDraftOnBlur}>
+          <div className="event-studio-content">
+          <section className="event-studio-section">
+            <div className="event-studio-section-heading"><span>01</span><div><h3>Event details</h3><p>Give students the essentials and a clear reason to attend.</p></div></div>
+            <label htmlFor="event-title">Event title</label><input id="event-title" value={form.title} onChange={(eventChange) => update('title', eventChange.target.value)} placeholder="Name your event" required />
+            <label htmlFor="event-category">Category</label><select id="event-category" value={form.category} onChange={(eventChange) => update('category', eventChange.target.value)} required><option value="">Select category</option>{categories.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select>
+            <label htmlFor="event-activity">Event activity</label><textarea id="event-activity" rows={3} value={form.activity} onChange={(eventChange) => update('activity', eventChange.target.value)} placeholder="What should students expect?" required />
+          </section>
+          <section className="event-studio-section">
+            <div className="event-studio-section-heading"><span>02</span><div><h3>Schedule</h3><p>Start time is required. Add an end time or let this event end at 11:59 PM WAT.</p></div></div>
+            <label htmlFor="event-date">Start date</label><EventDateField id="event-date" label="Start date" value={form.date} onChange={(value) => update('date', value)} required={form.status !== 'Draft'} />
+            <TimeWheelPicker label="Start time" value={form.startClock} onChange={(value) => update('startClock', value)} />
+            <label className="event-end-time-toggle" htmlFor="event-end-time-enabled">
+              <input id="event-end-time-enabled" type="checkbox" checked={form.endTimeEnabled === true} onChange={(eventChange) => {
+                update('endTimeEnabled', eventChange.target.checked)
+                if (!eventChange.target.checked) {
+                  update('endDateTime', '')
+                  update('endClock', '')
+                }
+              }} />
+              <span><strong>Add an end time</strong><small>Without one, the event ends at 11:59 PM WAT on its start date.</small></span>
+            </label>
+            {form.endTimeEnabled && <>
+              <label htmlFor="event-end-date">End date</label><EventDateField id="event-end-date" label="End date" value={form.endDateTime} onChange={(value) => update('endDateTime', value)} />
+              <TimeWheelPicker label="End time" value={form.endClock} onChange={(value) => update('endClock', value)} />
+            </>}
+          </section>
+          <section className="event-studio-section">
+            <div className="event-studio-section-heading"><span>03</span><div><h3>Location &amp; links</h3><p>Help students find the event and any useful online details.</p></div></div>
           <label htmlFor="event-venue">Venue</label><input id="event-venue" value={form.venue} onChange={(eventChange) => update('venue', eventChange.target.value)} maxLength={120} placeholder="e.g. LT1 / SEET Complex" required />
           <label htmlFor="event-landmark">Landmark &amp; directions <span className="optional-field-label">Optional</span></label><textarea id="event-landmark" rows={2} value={form.venueLandmark} onChange={(eventChange) => update('venueLandmark', eventChange.target.value)} maxLength={240} placeholder="Add a nearby landmark or directions students can follow" />
           {form.category === 'seminars' && <><label htmlFor="event-meeting-url">Online seminar link (optional)</label><input id="event-meeting-url" type="url" inputMode="url" autoComplete="url" maxLength={2048} value={form.meetingUrl || ''} onChange={(eventChange) => update('meetingUrl', eventChange.target.value)} placeholder="https://meet.google.com/..." /><small className="profile-edit-limit">Students can open this link from the full event card.</small></>}
           <label htmlFor="event-info-url">More event info <span className="optional-field-label">Optional</span></label><input id="event-info-url" type="url" inputMode="url" autoComplete="url" maxLength={2048} value={form.infoUrl || ''} onChange={(eventChange) => update('infoUrl', eventChange.target.value)} placeholder="https://..." /><small className="profile-edit-limit">Add a page with registration, updates, or more details. Students can open it from the event card.</small>
+          </section>
+          <section className="event-studio-section">
+            <div className="event-studio-section-heading"><span>04</span><div><h3>Attendee registration</h3><p>Optionally collect custom details when students RSVP.</p></div></div>
           <section className="registration-builder" aria-labelledby="registration-builder-title">
             <div className="registration-builder-heading">
               <div>
@@ -722,6 +751,9 @@ function EventEditor({
               </div>
             )}
           </section>
+          </section>
+          <section className="event-studio-section">
+            <div className="event-studio-section-heading"><span>05</span><div><h3>Audience &amp; media</h3><p>Choose who can see this event and add optional banners.</p></div></div>
           <label htmlFor="event-banner">Event banner (optional)</label>
           <input ref={bannerInput} id="event-banner" type="file" accept="image/*" multiple hidden onChange={async (eventChange) => {
             const files = Array.from(eventChange.target.files || [])
@@ -770,6 +802,10 @@ function EventEditor({
             </div>
           )}
           <fieldset className="audience-levels"><legend>Target audience levels</legend>{[['all', 'All levels'], ['100', '100'], ['200', '200'], ['300', '300'], ['400', '400'], ['500', '500']].map(([value, label]) => <label key={value}><input type="checkbox" checked={form.audience.includes(value)} onChange={(eventChange) => update('audience', eventChange.target.checked ? [...form.audience.filter((level) => level !== 'all' && value !== 'all'), value] : form.audience.filter((level) => level !== value))} /> {label}</label>)}</fieldset>
+          <label htmlFor="event-audience-label">Custom audience badge <span className="optional-field-label">Optional</span></label>
+          <input id="event-audience-label" value={form.audienceLabel || ''} onChange={(eventChange) => update('audienceLabel', eventChange.target.value)} maxLength={48} placeholder="e.g. FUTA Freshers" aria-describedby="event-audience-label-help" />
+          <small id="event-audience-label-help" className="profile-edit-limit">This text appears on the event card and makes the event visible to all student levels.</small>
+          </section>
           {draftSaved && !publishedAtOpen && <p className="event-draft-status" role="status">{draftSyncing ? 'Saving draft…' : draftSyncError ? 'Draft saved on this device; server sync will retry.' : 'Draft saved automatically.'}</p>}
           {draftSyncError && <p className="form-error" role="status">{draftSyncError}</p>}
           {duplicateState?.matches?.length > 0 && (
@@ -781,7 +817,7 @@ function EventEditor({
               <div className="event-duplicate-matches">
                 {duplicateState.matches.map(({ event: match, score }) => (
                 <button key={getEventId(match)} type="button" className="event-duplicate-match" disabled={saving || bannerProcessing} onClick={() => onOpenDuplicate?.(match)}>
-                    <span><strong>{match.title}</strong><small>{match.category} · {match.venue}</small><small>{formatCampusDateTime(match.date || match.startTime)} – {formatCampusDateTime(match.endTime)}</small><small>{match.activity}</small></span>
+                    <span><strong>{match.title}</strong><small>{match.category} · {match.venue}</small><small>{formatCampusDateTime(match.date || match.startTime)}{match.endTime ? ` – ${formatCampusDateTime(match.endTime)}` : ''}</small><small>{match.activity}</small></span>
                     <b>{score}%</b>
                   </button>
                 ))}
@@ -802,7 +838,8 @@ function EventEditor({
             </section>
           )}
           {error && <p className="form-error" role="alert">{error}</p>}
-          <div className="event-form-actions">{!publishedAtOpen && <button type="button" className="event-draft-btn" disabled={saving || bannerProcessing} onClick={saveDraft}>Save draft</button>}<button className="setup-submit" type="submit" data-status="Published" disabled={saving || bannerProcessing}>{bannerProcessing ? 'Preparing banners…' : 'Publish event'} <span>→</span></button></div>
+          </div>
+          <div className={`event-form-actions ${publishedAtOpen ? 'is-published' : ''}`}>{!publishedAtOpen && <button type="button" className="event-draft-btn" disabled={saving || bannerProcessing} onClick={saveDraft}>Save draft</button>}<button className="setup-submit" type="submit" data-status="Published" disabled={saving || bannerProcessing}>{bannerProcessing ? 'Preparing banners…' : form.id ? 'Publish Changes' : 'Publish Event'} <span>→</span></button></div>
         </form>
       </section>
     </div>

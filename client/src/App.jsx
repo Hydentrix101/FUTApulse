@@ -12,7 +12,7 @@ import BrandHeart from './components/BrandHeart'
 import AppTour from './components/AppTour'
 import { API_BASE_URL, SOCKET_BASE_URL } from './config/api'
 import { isPublicRecapVisible, matchesProfileAudience } from './utils/eventVisibility'
-import { formatCampusDateTime, parseCampusDateTime } from './utils/campusTime'
+import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from './utils/campusTime'
 import { getFacultyLogoPath } from './utils/faculties'
 import { io } from 'socket.io-client'
 
@@ -289,13 +289,18 @@ function getStartTime(event) {
 }
 
 function hasEventEnded(event, now = Date.now()) {
-  const endTime = parseCampusDateTime(event?.endTime || '')?.getTime() ?? NaN
+  const endTime = getEffectiveEventEndTime(event)?.getTime() ?? NaN
   return Number.isFinite(endTime) && endTime <= now
 }
 
 function isWithinEventDisplayWindow(event, now = Date.now()) {
   const startTime = parseCampusDateTime(getStartTime(event) || '')?.getTime() ?? NaN
-  const endTime = parseCampusDateTime(event?.endTime || '')?.getTime() ?? NaN
+  const endTime = getEffectiveEventEndTime(event)?.getTime() ?? NaN
+  if (event?.manuallyEndedAt || !event?.endTime) {
+    return Number.isFinite(startTime)
+      && Number.isFinite(endTime)
+      && endTime > now
+  }
   return Number.isFinite(startTime)
     && Number.isFinite(endTime)
     && endTime > startTime
@@ -400,7 +405,7 @@ function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
             </div>
             <h3 className="preview-title">{event.title}</h3>
             <span className="home-featured-venue"><MapPin size={13} /> {event.venue || 'Venue TBA'}</span>
-            <div className="home-featured-meta"><CountdownPill startTime={getStartTime(event)} endTime={event.endTime} /><span><Clock3 size={12} /> {formatEventTimeRange(event)}</span></div>
+            <div className="home-featured-meta"><CountdownPill startTime={getStartTime(event)} endTime={getEffectiveEventEndTime(event)} /><span><Clock3 size={12} /> {formatEventTimeRange(event)}</span></div>
             <div className="home-featured-attendance" aria-label={`People coming: ${Number(event.turnoutCount ?? event.attendeeCount ?? event.rsvpCount) || 0}`}><strong>{Number(event.turnoutCount ?? event.attendeeCount ?? event.rsvpCount) || 0}</strong><span>People are coming</span></div>
           </div>
         </>
@@ -409,7 +414,7 @@ function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
           <div className="home-category-banner">
             {bannerFailed || !bannerSource ? <span className="preview-fallback"><Sparkles size={24} /></span> : <img loading="lazy" decoding="async" src={bannerSource} alt="" onError={() => setFailedBannerSource(bannerSource)} />}
             <span className="home-preview-organizer"><span className="organizer-micro-avatar">{avatarFailed ? <Building2 size={14} /> : <img loading="lazy" decoding="async" src={event.organizerPicture || fallback} alt="" onError={(error) => { const image = error.currentTarget; if (image.dataset.fallback) { setAvatarFailed(true); return } image.dataset.fallback = 'true'; image.src = fallback }} />}</span><span className="home-organizer-name">{event.organizerName || event.organizer?.name || 'Campus Organizer'}</span></span>
-            <span className="home-category-countdown"><CountdownPill startTime={getStartTime(event)} endTime={event.endTime} /></span>
+            <span className="home-category-countdown"><CountdownPill startTime={getStartTime(event)} endTime={getEffectiveEventEndTime(event)} /></span>
           </div>
           <h3 className="preview-title">{event.title}</h3>
           <span className="home-category-venue"><MapPin size={11} /> {event.venue || 'Venue TBA'}</span>
@@ -445,7 +450,7 @@ function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
         <div className="preview-info">
           <span className="preview-location"><MapPin size={12} /> {event.venue || 'Venue TBA'}</span>
           <span className="preview-time-range"><Clock3 size={12} /> {formatEventTimeRange(event)}</span>
-          <CountdownPill startTime={getStartTime(event)} endTime={event.endTime} />
+          <CountdownPill startTime={getStartTime(event)} endTime={getEffectiveEventEndTime(event)} />
         </div>
       </div>
       </>}
@@ -607,6 +612,8 @@ function FutaPulseApp() {
   const organizerTouchStart = useRef(null)
   const [eventDeleteTarget, setEventDeleteTarget] = useState(null)
   const [eventDeleting, setEventDeleting] = useState(false)
+  const [eventEndTarget, setEventEndTarget] = useState(null)
+  const [eventEnding, setEventEnding] = useState(false)
   const [eventEditor, setEventEditor] = useState(null)
   const [recapUploadTarget, setRecapUploadTarget] = useState(null)
   const [recapPhotoFiles, setRecapPhotoFiles] = useState([])
@@ -797,7 +804,7 @@ function FutaPulseApp() {
     Object.values(autoScrollResumeTimersRef.current).forEach((timer) => window.clearTimeout(timer))
   }, [])
 
-  const eventExpiryScheduleKey = events.map((event) => `${getEventId(event)}:${event.endTime || ''}:${event.recapPublishedAt || ''}`).join('|')
+  const eventExpiryScheduleKey = events.map((event) => `${getEventId(event)}:${event.endTime || ''}:${event.effectiveEndTime || ''}:${event.manuallyEndedAt || ''}:${event.recapPublishedAt || ''}`).join('|')
   const feedExpiryEventsRef = useRef(events)
   useEffect(() => { feedExpiryEventsRef.current = events }, [events])
 
@@ -1470,10 +1477,13 @@ function FutaPulseApp() {
       setReminderClock(now)
       const nextExpiry = feedExpiryEventsRef.current
         .flatMap((event) => {
-          const endTime = parseCampusDateTime(event.endTime || '')?.getTime() ?? NaN
+          const endTime = getEffectiveEventEndTime(event)?.getTime() ?? NaN
           const recapPublishedAt = Date.parse(event.recapPublishedAt || '')
           return [
-            ...(Number.isFinite(endTime) ? [endTime, endTime + (30 * 60 * 1000)] : []),
+            ...(Number.isFinite(endTime) ? [
+              endTime,
+              ...(!event.manuallyEndedAt && event.endTime ? [endTime + (30 * 60 * 1000)] : [])
+            ] : []),
             ...(Number.isFinite(recapPublishedAt) ? [recapPublishedAt + (30 * 60 * 1000)] : []),
           ]
         })
@@ -2085,6 +2095,10 @@ function FutaPulseApp() {
       if (!eventDeleting) setEventDeleteTarget(null)
       return
     }
+    if (eventEndTarget) {
+      if (!eventEnding) setEventEndTarget(null)
+      return
+    }
     if (reportTarget) {
       setReportTarget(null)
       return
@@ -2148,6 +2162,8 @@ function FutaPulseApp() {
     dismissAutoNotificationPrompt,
     eventDeleteTarget,
     eventDeleting,
+    eventEndTarget,
+    eventEnding,
     eventEditor,
     facultyLogoOpen,
     guidelinesOpen,
@@ -2169,6 +2185,7 @@ function FutaPulseApp() {
     setEmailChangePending,
     setEventDeleteTarget,
     setEventDuplicateState,
+    setEventEndTarget,
     setEventEditor,
     setFacultyLogoOpen,
     setOrganizerBroadcastTarget,
@@ -2986,6 +3003,7 @@ function FutaPulseApp() {
       banner: banner || eventData.banner || eventData.bannerImages?.[0] || '',
       bannerImages: Array.isArray(eventData.bannerImages) ? eventData.bannerImages : [],
       audience: eventData.audience?.length ? eventData.audience : ['all'],
+      audienceLabel: eventData.audienceLabel || '',
       venueLandmark: eventData.venueLandmark || '',
       meetingUrl: eventData.meetingUrl || '',
       infoUrl: eventData.infoUrl || '',
@@ -3061,6 +3079,46 @@ function FutaPulseApp() {
     }
   }
 
+  const endOwnedEvent = async (event) => {
+    const eventId = String(getEventId(event) || '')
+    if (!eventId || !session?.token) return
+    if (!networkOnline) {
+      notify('Connect to the internet before ending an event.', 'error')
+      return
+    }
+    setEventEnding(true)
+    try {
+      const result = await apiRequest(`/api/events/${encodeURIComponent(eventId)}/end`, {
+        method: 'POST',
+        body: JSON.stringify({ expectedRevision: event.revision }),
+      }, session.token)
+      if (!result.event?.id) throw new Error('The server did not confirm that the event ended.')
+      eventFeedAppliedVersionRef.current = ++eventFeedRequestVersionRef.current
+      setEvents((current) => current.map((item) => String(getEventId(item)) === eventId
+        ? { ...item, ...result.event }
+        : item))
+      setReminderIds((current) => current.filter((id) => String(id) !== eventId))
+      setReminderTimes((current) => {
+        const next = { ...current }
+        delete next[eventId]
+        safeSetStored('futapulse-reminders', JSON.stringify(next))
+        return next
+      })
+      setEngagementQueue((current) => {
+        const next = current.filter((action) => String(action.eventId) !== eventId || action.type !== 'reminder')
+        safeSetStored('futapulse-engagement-sync-queue', JSON.stringify(next))
+        return next
+      })
+      setFeedClock(Date.now())
+      setEventEndTarget(null)
+      notify(result.warning || 'Event ended. It has left the active feed and is available in your look-back archive.', result.warning ? 'error' : 'success')
+    } catch (error) {
+      notify(error.message || 'Unable to end this event right now.', 'error')
+    } finally {
+      setEventEnding(false)
+    }
+  }
+
   const saveEvent = async (eventData, banner) => {
     if (!profile || !session?.token) {
       notify('Please sign in and complete your profile before creating events.', 'error')
@@ -3077,8 +3135,8 @@ function FutaPulseApp() {
       const status = eventData.status || 'Draft'
       if (status === 'Published') {
         if (!validStart) throw new Error('Choose a valid event start date and time before publishing.')
-        if (!endAt || !Number.isFinite(endAt.getTime())) throw new Error('Choose a valid event end time before publishing.')
-        if (endAt.getTime() <= startAt.getTime()) throw new Error('The event end time must be later than the start time.')
+        if (eventData.endDateTime && (!endAt || !Number.isFinite(endAt.getTime()))) throw new Error('Choose a valid event end time.')
+        if (endAt && endAt.getTime() <= startAt.getTime()) throw new Error('The event end time must be later than the start time.')
       }
       const savedEvent = {
         title: eventData.title || '',
@@ -3091,6 +3149,7 @@ function FutaPulseApp() {
         banner: banner || eventData.banner || eventData.bannerImages?.[0] || '',
         bannerImages: Array.isArray(eventData.bannerImages) ? eventData.bannerImages : [],
         audience: eventData.audience?.length ? eventData.audience : ['all'],
+        audienceLabel: eventData.audienceLabel || '',
         venueLandmark: eventData.venueLandmark || '',
         meetingUrl: eventData.meetingUrl || '',
         infoUrl: eventData.infoUrl || '',
@@ -3637,7 +3696,7 @@ function FutaPulseApp() {
                   {organizerEvents.length ? <div className="profile-events-list">
                     {organizerEvents.slice(0, visibleOrganizerCount).map((event) => {
                       const startAt = parseCampusDateTime(getStartTime(event) || '')?.getTime() ?? NaN
-                      const endAt = parseCampusDateTime(event.endTime || '')?.getTime() ?? NaN
+                      const endAt = getEffectiveEventEndTime(event)?.getTime() ?? NaN
                       const isEnded = Number.isFinite(endAt) && endAt <= clockNow
                       const isUpcoming = Number.isFinite(startAt) && startAt > clockNow && !isEnded
                       const isLive = Number.isFinite(startAt) && startAt <= clockNow && Number.isFinite(endAt) && endAt > clockNow
@@ -3696,6 +3755,11 @@ function FutaPulseApp() {
                               <button type="button" className="btn-item-edit" onClick={() => { setEventDuplicateState({ code: '', matches: [] }); setEventEditor(event) }}>Edit</button>
                               <button type="button" className="btn-item-delete" onClick={() => setEventDeleteTarget(event)} aria-label={`Cancel event ${event.title}`}><Trash2 size={17} /><span>Cancel</span></button>
                             </>}
+                            {organizerTab === 'events' && isActiveEvent && !isEnded && (
+                              <button type="button" className="btn-item-edit profile-event-end" onClick={() => setEventEndTarget(event)} aria-label={`End event ${event.title} now`}>
+                                <Clock3 size={16} /><span>End event now</span>
+                              </button>
+                            )}
                             {organizerTab === 'events' && isActiveEvent && isLive && (
                               <button type="button" className="btn-item-edit" onClick={() => { setOrganizerBroadcastTarget(event); setOrganizerBroadcastText('') }}>Broadcast</button>
                             )}
@@ -4130,7 +4194,7 @@ function FutaPulseApp() {
                           <article key={item.eventId} className="event-report-review-card">
                             <strong>{item.event.title}</strong>
                             <span>{item.event.organizerName || 'Campus Organizer'} · {item.event.category} · {item.event.venue}</span>
-                            <span>{formatCampusDateTime(item.event.date)} – {formatCampusDateTime(item.event.endTime)}</span>
+                            <span>{formatCampusDateTime(item.event.date)}{item.event.endTime ? ` – ${formatCampusDateTime(item.event.endTime)}` : ''}</span>
                             <p>{item.event.activity}</p>
                             <button type="button" className="event-report-open" onClick={() => { setProfileMenuOpen(false); setDetailEvent(item.event) }}>Open full event</button>
                             <div className="event-report-reasons"><strong>{item.reporterIds.length} reports</strong>{item.reports.map((report, index) => <span key={`${item.eventId}-${report.reporterUserId}`}>{index + 1}. {REPORT_REASON_LABELS[report.reason] || REPORT_REASON_LABELS.other}{report.details ? ` — ${report.details}` : ''}</span>)}</div>
@@ -4156,15 +4220,29 @@ function FutaPulseApp() {
         <div className="modal-backdrop event-delete-backdrop" role="presentation" onMouseDown={(event) => { if (!eventDeleting && event.target === event.currentTarget) setEventDeleteTarget(null) }}>
           <section className="event-delete-modal glass-panel" role="dialog" aria-modal="true" aria-labelledby="delete-event-title">
             <span className="event-delete-icon"><Trash2 size={22} /></span>
-            <h2 id="delete-event-title">{eventDeleteTarget.status === 'Draft' ? 'Delete this draft?' : eventDeleteTarget.status === 'Cancelled' || (parseCampusDateTime(eventDeleteTarget.endTime || '')?.getTime() ?? NaN) <= clockNow ? 'Remove this event?' : 'Cancel this event?'}</h2>
+            <h2 id="delete-event-title">{eventDeleteTarget.status === 'Draft' ? 'Delete this draft?' : eventDeleteTarget.status === 'Cancelled' || hasEventEnded(eventDeleteTarget, clockNow) ? 'Remove this event?' : 'Cancel this event?'}</h2>
             <p><strong>{eventDeleteTarget.title || 'Untitled draft'}</strong>{eventDeleteTarget.status === 'Draft'
               ? ' will be permanently deleted.'
-              : eventDeleteTarget.status === 'Cancelled' || (parseCampusDateTime(eventDeleteTarget.endTime || '')?.getTime() ?? NaN) <= clockNow
+              : eventDeleteTarget.status === 'Cancelled' || hasEventEnded(eventDeleteTarget, clockNow)
                 ? ' will be permanently removed from your profile. This cannot be undone.'
                 : ' will be removed from the public feed immediately. Attendees will be notified, and you can refer to it in your profile for seven days.'}</p>
             <div className="event-delete-actions">
               <button type="button" className="profile-edit-pill" onClick={() => setEventDeleteTarget(null)} disabled={eventDeleting}>Keep it</button>
-              <button type="button" className="delete-account-submit" onClick={() => { void deleteOwnedEvent(eventDeleteTarget) }} disabled={eventDeleting}>{eventDeleting ? 'Saving…' : eventDeleteTarget.status === 'Draft' || eventDeleteTarget.status === 'Cancelled' || (parseCampusDateTime(eventDeleteTarget.endTime || '')?.getTime() ?? NaN) <= clockNow ? 'Remove permanently' : 'Cancel event'}</button>
+              <button type="button" className="delete-account-submit" onClick={() => { void deleteOwnedEvent(eventDeleteTarget) }} disabled={eventDeleting}>{eventDeleting ? 'Saving…' : eventDeleteTarget.status === 'Draft' || eventDeleteTarget.status === 'Cancelled' || hasEventEnded(eventDeleteTarget, clockNow) ? 'Remove permanently' : 'Cancel event'}</button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {eventEndTarget && (
+        <div className="modal-backdrop event-delete-backdrop" role="presentation" onMouseDown={(event) => { if (!eventEnding && event.target === event.currentTarget) setEventEndTarget(null) }}>
+          <section className="event-delete-modal glass-panel event-end-modal" role="dialog" aria-modal="true" aria-labelledby="end-event-title">
+            <span className="event-delete-icon"><Clock3 size={22} /></span>
+            <h2 id="end-event-title">End this event now?</h2>
+            <p><strong>{eventEndTarget.title}</strong> will leave the active feed immediately. Students will no longer be able to RSVP, and the event will move to your ended-event archive.</p>
+            <div className="event-delete-actions">
+              <button type="button" className="profile-edit-pill" onClick={() => setEventEndTarget(null)} disabled={eventEnding}>Keep event active</button>
+              <button type="button" className="delete-account-submit" onClick={() => { void endOwnedEvent(eventEndTarget) }} disabled={eventEnding}>{eventEnding ? 'Ending…' : 'End event now'}</button>
             </div>
           </section>
         </div>

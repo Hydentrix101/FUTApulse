@@ -1,4 +1,4 @@
-import { parseCampusDateTime } from './campusTime'
+import { getEffectiveEventEndTime } from './campusTime'
 
 const RECAP_DISPLAY_WINDOW_MS = 30 * 60_000
 
@@ -7,7 +7,7 @@ function normalizeAudienceLevel(value) {
 }
 
 export function isPublicRecapVisible(event, now = Date.now()) {
-  const endAt = parseCampusDateTime(event?.endTime || '')?.getTime() ?? NaN
+  const endAt = getEffectiveEventEndTime(event)?.getTime() ?? NaN
   const publishedAt = Date.parse(event?.recapPublishedAt || '')
   return ['Published', 'Live'].includes(event?.status)
     && Number.isFinite(endAt)
@@ -21,6 +21,7 @@ export function isPublicRecapVisible(event, now = Date.now()) {
 
 export function matchesProfileAudience(event, profile, now = Date.now()) {
   if (isPublicRecapVisible(event, now) || !profile?.level) return true
+  if (String(event?.audienceLabel || '').trim()) return true
 
   const rawAudience = Array.isArray(event?.audience)
     ? event.audience

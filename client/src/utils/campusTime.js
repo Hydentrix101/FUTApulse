@@ -38,6 +38,25 @@ export function getCampusDateTimeParts(value) {
   }
 }
 
+export function getEffectiveEventEndTime(event) {
+  const manualEnd = parseCampusDateTime(event?.manuallyEndedAt || '')
+  if (manualEnd) return manualEnd
+  const effectiveEnd = parseCampusDateTime(event?.effectiveEndTime || '')
+  if (effectiveEnd) return effectiveEnd
+  const explicitEnd = parseCampusDateTime(event?.endTime || '')
+  if (explicitEnd) return explicitEnd
+
+  const startValue = typeof event?.startTime === 'string' && event.startTime.trim()
+    ? event.startTime.trim()
+    : event?.date || ''
+  const startMatch = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(startValue)
+  const start = parseCampusDateTime(startMatch && event?.date
+    ? `${String(event.date).slice(0, 10)}T${startValue.length === 5 ? `${startValue}:00` : startValue}`
+    : startValue)
+  const campusParts = start ? getCampusDateTimeParts(start) : null
+  return campusParts ? parseCampusDateTime(`${campusParts.date}T23:59:59.999`) : null
+}
+
 export function formatCampusDateTime(value, options = {}) {
   const instant = parseCampusDateTime(value)
   if (!instant) return ''

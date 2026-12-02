@@ -21,6 +21,9 @@ const {
   buildRsvpReminderSchedule,
   buildCriticalEventUpdateDetails,
   parseCampusDateTime,
+  eventEndDate,
+  isWithinEventDisplayWindow,
+  eventAudienceMatchesLevel,
   isNotificationProfileEligible,
   isAllowedWebPushEndpoint,
   isTransientPushFailure,
@@ -176,6 +179,29 @@ test("notification scheduling interprets campus-local timestamps as WAT and pres
     ["30m", "2026-10-25T08:30:00.000Z"],
     ["start", "2026-10-25T09:00:00.000Z"]
   ]);
+});
+
+test("events without an explicit end use the WAT 11:59 PM boundary and custom labels target all levels", () => {
+  const event = {
+    date: "2026-10-25T10:00:00Z",
+    startTime: "2026-10-25T10:00:00Z",
+    audience: ["100"],
+    audienceLabel: "FUTA Freshers"
+  };
+  const end = eventEndDate(event);
+  assert.equal(end.toISOString(), "2026-10-25T22:59:59.999Z");
+  assert.equal(isWithinEventDisplayWindow(event, end.getTime() - 1), true);
+  assert.equal(isWithinEventDisplayWindow(event, end.getTime()), false);
+  assert.equal(isWithinEventDisplayWindow({ date: "2026-10-25T10:00:00Z" }, end.getTime() - 1), true,
+    "legacy date-only starts still receive an effective end time");
+  assert.equal(eventAudienceMatchesLevel(event, "500"), true);
+
+  const manuallyEnded = { ...event, manuallyEndedAt: "2026-10-25T12:00:00Z" };
+  assert.equal(eventEndDate(manuallyEnded).toISOString(), "2026-10-25T12:00:00.000Z");
+  assert.equal(isWithinEventDisplayWindow(manuallyEnded, Date.parse("2026-10-25T12:00:00Z")), false);
+
+  const explicitEnd = { ...event, endTime: "2026-10-25T12:00" };
+  assert.equal(isWithinEventDisplayWindow(explicitEnd, Date.parse("2026-10-25T11:29:00Z")), true);
 });
 
 test("Web Push accepts supported provider hosts and rejects arbitrary HTTPS endpoints", () => {
@@ -1043,10 +1069,11 @@ test("GET /api/events/hot includes every event with RSVPs from over half of prof
     assert.equal(response.status, 200);
     const body = await response.json();
     const hotIds = body.events.map((event) => event.id);
-    assert.equal(body.events.length, 10, "all qualifying events must be returned, without a top-five cap");
+    assert.equal(body.events.length, 11, "all qualifying events must be returned, without a top-five cap");
     assert.ok(hotIds.includes("event-high"));
     assert.ok(hotIds.includes("event-mid"));
     assert.ok(hotIds.includes("event-ended-29m"), "events remain eligible during the existing ended grace period");
+    assert.ok(hotIds.includes("event-no-end"), "valid no-end events remain eligible through their WAT end of day");
     assert.equal(hotIds.includes("event-low"), false, "exactly half is not more than half, even with high reminders");
     assert.equal(body.events.find((event) => event.id === "event-mid").hotRsvpPercentage, 75);
     assert.ok(body.events.every((event) => event.isHot));
@@ -1215,7 +1242,7 @@ test("legacy Google-only accounts can set their first FUTApulse password using a
   assert.ok((await login.json()).token);
 });
 
-test("GET /api/events/hot keeps ended events only through the 30-minute grace period", async () => {
+test("GET /api/events/hot applies end-of-day expiry to valid no-end legacy events", async () => {
   const originalDatabase = fs.readFileSync(dataFile, "utf8");
   const profile = { name: "Test Student", faculty: "SEET", department: "Computer Science", level: "200", role: "explorer" };
   const users = Array.from({ length: 4 }, (_, index) => ({
@@ -1231,21 +1258,22 @@ test("GET /api/events/hot keeps ended events only through the 30-minute grace pe
     const { events } = await response.json();
     assert.ok(events.some((event) => event.id === "event-ended-29m"));
     assert.ok(!events.some((event) => event.id === "event-ended-31m"));
-    assert.ok(!events.some((event) => event.id === "event-no-end"));
+    assert.ok(events.some((event) => event.id === "event-no-end"),
+      "valid legacy date-only events without an end time use their WAT end-of-day boundary");
     assert.ok(!events.some((event) => event.id === "event-invalid-window"));
   } finally {
     fs.writeFileSync(dataFile, originalDatabase);
   }
 });
 
-test("GET /api/events preserves the shared grace window and omits legacy invalid-time events", async () => {
+test("GET /api/events applies end-of-day expiry and omits invalid-time events", async () => {
   const response = await fetch(`http://127.0.0.1:${server.address().port}/api/events`);
   assert.equal(response.status, 200);
   const { events } = await response.json();
   const ids = new Set(events.map((event) => event.id));
   assert.ok(ids.has("event-ended-29m"));
   assert.ok(!ids.has("event-ended-31m"));
-  assert.ok(!ids.has("event-no-end"));
+  assert.ok(ids.has("event-no-end"));
   assert.ok(!ids.has("event-invalid-window"));
 });
 
@@ -2036,6 +2064,160 @@ test("Cloudinary verification is admin-only, checks credentials, and never retur
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  }
+});
+
+test("optional end-time publishing, custom audience labels, and organizer event closure work end to end", async () => {
+  const originalDatabase = fs.readFileSync(dataFile, "utf8");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const owner = await createVerifiedAccount(baseUrl, "event-studio-owner@futa.edu.ng", "event_studio_owner");
+    const viewer = await createVerifiedAccount(baseUrl, "event-studio-viewer@futa.edu.ng", "event_studio_viewer");
+    const ownerHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${owner.token}` };
+    const viewerHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${viewer.token}` };
+    for (const [headers, username, level] of [
+      [ownerHeaders, "event_studio_owner", "200"],
+      [viewerHeaders, "event_studio_viewer", "500"]
+    ]) {
+      const profile = await fetch(`${baseUrl}/api/profile/setup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          username,
+          displayName: username,
+          faculty: "SEET",
+          department: "Computer Science",
+          level,
+          role: "explorer"
+        })
+      });
+      assert.equal(profile.status, 200);
+    }
+
+    const start = new Date(Date.now() + 60 * 60_000);
+    const missingStartTime = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        title: "Event Studio missing start-time test",
+        category: "social",
+        activity: "Start time is mandatory",
+        date: start.toISOString(),
+        venue: "Test Hall",
+        audience: ["all"],
+        status: "Published"
+      })
+    });
+    assert.equal(missingStartTime.status, 400);
+
+    const createResponse = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        title: "Event Studio optional end test",
+        category: "social",
+        activity: "Verify custom audience and end-of-day behavior",
+        date: start.toISOString(),
+        startTime: start.toISOString(),
+        venue: "Test Hall",
+        audience: ["100"],
+        audienceLabel: "FUTA Freshers",
+        requiresCustomRegistration: true,
+        registrationFields: [{ id: "fullName", label: "Full name", type: "text", required: true }],
+        status: "Published"
+      })
+    });
+    assert.equal(createResponse.status, 201);
+    const createdEvent = (await createResponse.json()).event;
+    const campusDateParts = new Intl.DateTimeFormat("en", {
+      timeZone: "Africa/Lagos",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(start);
+    const campusDate = Object.fromEntries(campusDateParts
+      .filter((part) => ["year", "month", "day"].includes(part.type))
+      .map(({ type, value }) => [type, value]));
+    const expectedEnd = new Date(parseCampusDateTime(
+      `${campusDate.year}-${campusDate.month}-${campusDate.day}T23:59`
+    ).getTime() + 59_999);
+    assert.equal(createdEvent.endTime, undefined);
+    assert.equal(createdEvent.effectiveEndTime, expectedEnd.toISOString());
+    assert.equal(createdEvent.audienceLabel, "FUTA Freshers");
+
+    const viewerFeed = await fetch(`${baseUrl}/api/events`, { headers: viewerHeaders });
+    assert.equal(viewerFeed.status, 200);
+    assert.ok((await viewerFeed.json()).events.some((event) => event.id === createdEvent.id),
+      "custom audience label events must be visible to students outside the selected level");
+
+    const duplicateResponse = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        title: "Event Studio optional end test",
+        category: "social",
+        activity: "Verify custom audience and end-of-day behavior",
+        date: start.toISOString(),
+        startTime: start.toISOString(),
+        venue: "Test Hall",
+        audience: ["100"],
+        audienceLabel: "FUTA Freshers",
+        requiresCustomRegistration: true,
+        registrationFields: [{ id: "fullName", label: "Full name", type: "text", required: true }],
+        status: "Published"
+      })
+    });
+    assert.equal(duplicateResponse.status, 409);
+    assert.equal((await duplicateResponse.json()).code, "DUPLICATE_EVENT",
+      "events with no explicit end should still participate in exact duplicate protection");
+
+    const unauthorizedClose = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ expectedRevision: createdEvent.revision })
+    });
+    assert.equal(unauthorizedClose.status, 403);
+
+    const closeResponse = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ expectedRevision: createdEvent.revision })
+    });
+    assert.equal(closeResponse.status, 200);
+    const closedEvent = (await closeResponse.json()).event;
+    assert.ok(closedEvent.manuallyEndedAt);
+    assert.equal(closedEvent.isEnded, true);
+    assert.equal(closedEvent.effectiveEndTime, closedEvent.manuallyEndedAt);
+
+    const closedRegistration = await fetch(`${baseUrl}/api/events/${createdEvent.id}/register`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ answers: [{ fieldId: "fullName", value: "Test Attendee" }] })
+    });
+    assert.equal(closedRegistration.status, 409);
+
+    const closedRsvp = await fetch(`${baseUrl}/api/events/${createdEvent.id}/engagement`, {
+      method: "PATCH",
+      headers: viewerHeaders,
+      body: JSON.stringify({ type: "rsvp", attending: true })
+    });
+    assert.equal(closedRsvp.status, 409);
+
+    const updatedViewerFeed = await fetch(`${baseUrl}/api/events`, { headers: viewerHeaders });
+    assert.ok(!(await updatedViewerFeed.json()).events.some((event) => event.id === createdEvent.id),
+      "manual close removes an event from the active feed immediately");
+    const ownerFeed = await fetch(`${baseUrl}/api/events`, { headers: ownerHeaders });
+    assert.ok((await ownerFeed.json()).events.some((event) => event.id === createdEvent.id),
+      "manually ended events remain in the organizer's recent archive");
+
+    const repeatedClose = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ expectedRevision: closedEvent.revision })
+    });
+    assert.equal(repeatedClose.status, 409);
+  } finally {
+    fs.writeFileSync(dataFile, originalDatabase);
   }
 });
 

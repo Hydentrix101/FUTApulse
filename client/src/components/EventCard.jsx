@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, Share2, TriangleAlert, X } from 'lucide-react'
 import CountdownPill from './CountdownPill'
 import { isPublicRecapVisible } from '../utils/eventVisibility'
-import { formatCampusDateTime, parseCampusDateTime } from '../utils/campusTime'
+import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from '../utils/campusTime'
 import { getFacultyLogoPath } from '../utils/faculties'
 
 const categoryStyles = {
@@ -56,7 +56,8 @@ const FACULTY_LOGO_FALLBACK = `data:image/svg+xml;charset=UTF-8,${encodeURICompo
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="24" fill="#10253d"/><path d="M64 18 104 34v28c0 25-16 40-40 50C40 102 24 87 24 62V34z" fill="#2563eb"/><path d="M64 31 92 42v20c0 18-10 29-28 37-18-8-28-19-28-37V42z" fill="#f8fafc"/><text x="64" y="69" text-anchor="middle" font-family="Arial,sans-serif" font-size="18" font-weight="700" fill="#10253d">FUTA</text></svg>',
 )}`
 
-function getTargetLabel(audience) {
+function getTargetLabel(audience, customLabel) {
+  if (typeof customLabel === 'string' && customLabel.trim()) return customLabel.trim()
   const levels = Array.isArray(audience)
     ? audience
     : typeof audience === 'string'
@@ -168,19 +169,20 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
     }, 0)
     : 0
   const startDate = parseCampusDateTime(event.startTime || event.date)
-  const endDate = parseCampusDateTime(event.endTime)
-  const endDateLabel = endDate
-    ? formatCampusDateTime(endDate, { year: undefined, dateStyle: undefined, timeStyle: undefined, month: 'short', day: 'numeric' })
+  const endDate = getEffectiveEventEndTime(event)
+  const displayEndDate = parseCampusDateTime(event.endTime || '')
+  const endDateLabel = displayEndDate
+    ? formatCampusDateTime(displayEndDate, { year: undefined, dateStyle: undefined, timeStyle: undefined, month: 'short', day: 'numeric' })
     : ''
   const startDateLabel = startDate
     ? formatCampusDateTime(startDate, { year: undefined, dateStyle: undefined, timeStyle: undefined, month: 'short', day: 'numeric' })
     : ''
   const timeRange = startDate
-    ? `${startDateLabel} · ${formatCampusDateTime(startDate, { dateStyle: undefined, timeStyle: undefined, hour: 'numeric', minute: '2-digit' })}${endDateLabel ? `–${endDateLabel === startDateLabel ? '' : `${endDateLabel} · `}${formatCampusDateTime(endDate, { dateStyle: undefined, timeStyle: undefined, hour: 'numeric', minute: '2-digit' })}` : ''}`
+    ? `${startDateLabel} · ${formatCampusDateTime(startDate, { dateStyle: undefined, timeStyle: undefined, hour: 'numeric', minute: '2-digit' })}${endDateLabel ? `–${endDateLabel === startDateLabel ? '' : `${endDateLabel} · `}${formatCampusDateTime(displayEndDate, { dateStyle: undefined, timeStyle: undefined, hour: 'numeric', minute: '2-digit' })}` : ''}`
     : ''
-  const eventState = Number.isFinite(endDate.getTime()) && currentTime >= endDate.getTime()
+  const eventState = Number.isFinite(endDate?.getTime()) && currentTime >= endDate.getTime()
     ? 'participated'
-    : Number.isFinite(startDate.getTime()) && currentTime >= startDate.getTime()
+    : Number.isFinite(startDate?.getTime()) && currentTime >= startDate.getTime()
       ? 'there'
       : 'going'
 
@@ -311,8 +313,8 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
   return (
     <>
     <article ref={cardRef} className={`event-card ${category}-platform ${isHotEvent ? 'is-hot-event' : ''} ${isCancelled ? 'is-cancelled-event' : ''} flex flex-col overflow-hidden p-4 text-slate-100`}>
-      <div className="absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full border border-slate-600/80 bg-slate-950/90 px-2.5 py-1 text-[9px] font-bold tracking-wide text-slate-100">
-        {getTargetLabel(event.audience)}
+      <div className="absolute left-1/2 top-2 z-10 max-w-[80%] -translate-x-1/2 whitespace-normal break-words rounded-full border border-slate-600/80 bg-slate-950/90 px-2.5 py-1 text-center text-[9px] font-bold leading-tight tracking-wide text-slate-100">
+        {getTargetLabel(event.audience, event.audienceLabel)}
       </div>
       <span className={`category-badge ${categoryClass}`}>
         {isHotEvent && <><Flame size={12} aria-hidden="true" /> HOT · </>}{categoryLabel}
@@ -346,7 +348,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
         <div className="title-countdown-center col-start-2 row-start-1 min-w-0 pb-1 text-center">
           <h2 className="event-title text-xl font-black leading-tight tracking-tight text-white">{title}</h2>
           <div className="mt-1.5 flex justify-center">
-            <CountdownPill startTime={event.startTime || event.date} endTime={event.endTime} />
+            <CountdownPill startTime={event.startTime || event.date} endTime={endDate} />
           </div>
           {timeRange && <p className="event-time-range"><Clock3 size={13} aria-hidden="true" /> <time dateTime={startDate.toISOString()}>{timeRange}</time></p>}
         </div>

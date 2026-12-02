@@ -109,7 +109,7 @@ const ALLOWED_CATEGORIES = new Set(["academic", "tech", "social", "religious", "
 const ALLOWED_EVENT_AUDIENCE = new Set(["all", "100", "200", "300", "400", "500"]);
 const EVENT_EDITABLE_FIELDS = new Set([
   "title", "category", "activity", "date", "startTime", "endTime", "venue",
-  "venueLandmark", "meetingUrl", "infoUrl", "audience", "status", "banner",
+  "venueLandmark", "meetingUrl", "infoUrl", "audience", "audienceLabel", "status", "banner",
   "bannerImages", "clientRequestId", "expectedRevision", "allowSimilar",
   "requiresCustomRegistration", "registrationFields"
 ]);
@@ -259,7 +259,8 @@ function validateEvent(event) {
     category: 40,
     activity: 3000,
     venue: 120,
-    venueLandmark: 240
+    venueLandmark: 240,
+    audienceLabel: 48
   };
   for (const [field, maximum] of Object.entries(textLimits)) {
     if (event[field] !== undefined && (typeof event[field] !== "string" || event[field].length > maximum)) {
@@ -312,15 +313,20 @@ function validateEvent(event) {
     return "The event submission identifier is invalid.";
   }
   if (event.status === "Draft") return null;
-  const requiredFields = ["title", "category", "activity", "date", "endTime", "venue"];
+  const requiredFields = ["title", "category", "activity", "date", "startTime", "venue"];
   if (!requiredFields.every((field) => typeof event[field] === "string" && event[field].trim())) {
-    return "Published events require a title, category, activity, start time, end time, and venue.";
+    return "Published events require a title, category, activity, start date, start time, and venue.";
   }
   if (!Array.isArray(event.audience) || event.audience.length === 0) return "Choose at least one target audience level.";
   const start = parseCampusDateTime(event.startTime || event.date)?.getTime() ?? NaN;
-  const end = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return "Published events require valid start and end times.";
-  if (end <= start) return "The event end time must be later than the start time.";
+  if (!Number.isFinite(start)) return "Published events require a valid start date and time.";
+  if (event.endTime) {
+    const end = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
+    if (!Number.isFinite(end)) return "The event end time is invalid.";
+    if (end <= start) return "The event end time must be later than the start time.";
+  } else if ((eventScheduledEndDate(event)?.getTime() ?? NaN) <= start) {
+    return "An event without an end time must start before 11:59 PM WAT.";
+  }
   return null;
 }
 
@@ -508,8 +514,8 @@ function eventSimilarityScore(first, second) {
   const venueScore = firstVenue && firstVenue === secondVenue ? 1 : diceTokenSimilarity(first.venue, second.venue);
   const firstStart = new Date(first.date || first.startTime).getTime();
   const secondStart = new Date(second.date || second.startTime).getTime();
-  const firstEnd = new Date(first.endTime).getTime();
-  const secondEnd = new Date(second.endTime).getTime();
+  const firstEnd = eventScheduledEndDate(first)?.getTime() ?? NaN;
+  const secondEnd = eventScheduledEndDate(second)?.getTime() ?? NaN;
   let startScore = 0;
   let endScore = 0;
   if (Number.isFinite(firstStart) && Number.isFinite(secondStart)) {
@@ -538,7 +544,12 @@ function eventSimilarityScore(first, second) {
 
 function isWithinEventDisplayWindow(event, now = Date.now()) {
   const startTime = eventStartDate(event)?.getTime() ?? NaN;
-  const endTime = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
+  const endTime = eventEndDate(event)?.getTime() ?? NaN;
+  if (event.manuallyEndedAt || !event.endTime) {
+    return Number.isFinite(startTime)
+      && Number.isFinite(endTime)
+      && endTime > now;
+  }
   return Number.isFinite(startTime)
     && Number.isFinite(endTime)
     && endTime > startTime
@@ -546,7 +557,7 @@ function isWithinEventDisplayWindow(event, now = Date.now()) {
 }
 
 function isPublicRecapVisible(event, now = Date.now()) {
-  const eventEnd = new Date(event?.endTime || "").getTime();
+  const eventEnd = eventEndDate(event)?.getTime() ?? NaN;
   const publishedAt = new Date(event?.recapPublishedAt || "").getTime();
   return ["Published", "Live"].includes(event?.status)
     && Number.isFinite(eventEnd)
@@ -560,6 +571,7 @@ function isPublicRecapVisible(event, now = Date.now()) {
 
 function eventAudienceMatchesLevel(event, level) {
   if (isPublicRecapVisible(event) || !level) return true;
+  if (String(event?.audienceLabel || "").trim()) return true;
   const normalizeAudienceLevel = (value) => String(value).trim().toLowerCase().replace(/^(\d+)\s*l$/, "$1");
   const rawAudience = Array.isArray(event?.audience)
     ? event.audience
@@ -580,7 +592,9 @@ function toPublicEvent(event, viewerId = "") {
     clientRequestFingerprint,
     ...publicEvent
   } = event;
-  const endAt = parseCampusDateTime(event.endTime);
+  const effectiveEndTime = eventEndDate(event);
+  if (effectiveEndTime) publicEvent.effectiveEndTime = effectiveEndTime.toISOString();
+  const endAt = eventEndDate(event);
   publicEvent.isEnded = Boolean(endAt && endAt.getTime() <= Date.now());
   if (viewerId && String(event.createdByUserId || "") === String(viewerId)) {
     if (Number.isFinite(Number(viewCount))) publicEvent.viewCount = Number(viewCount);
@@ -637,6 +651,7 @@ const eventRecordSchema = new mongoose.Schema({
   category: { type: String, required: true, index: true },
   startsAt: { type: Date, default: null, index: true },
   endsAt: { type: Date, default: null, index: true },
+  manuallyEndedAt: { type: Date, default: null },
   lastAnnouncementAt: { type: Date, default: null },
   requiresCustomRegistration: { type: Boolean, default: false },
   registrationFields: {
@@ -945,7 +960,7 @@ async function scheduleEventEndedRecapPrompt(event) {
     await cancelEventEndedRecapPrompts(eventId);
     return;
   }
-  const endTime = parseCampusDateTime(event.endTime);
+  const endTime = eventEndDate(event);
   if (!endTime || Date.now() - endTime.getTime() > 7 * 24 * 60 * 60_000) {
     await cancelEventEndedRecapPrompts(eventId);
     return;
@@ -2077,7 +2092,7 @@ function buildFacultyTurnoutBreakdown(attendees, facultyByUserId = new Map()) {
 
 function eventDocumentFromRecord(event) {
   const startsAt = eventStartDate(event);
-  const endsAt = parseCampusDateTime(event.endTime);
+  const endsAt = eventEndDate(event);
   const registrationConfiguration = validateRegistrationConfiguration(event).value
     || { requiresCustomRegistration: false, registrationFields: [] };
   return {
@@ -2088,6 +2103,7 @@ function eventDocumentFromRecord(event) {
     category: String(event.category || ""),
     startsAt,
     endsAt,
+    manuallyEndedAt: parseCampusDateTime(event.manuallyEndedAt),
     ...registrationConfiguration,
     record: event
   };
@@ -2114,7 +2130,7 @@ function createEventPageCursor(record) {
 
 function isEventVisibleToFeed(event, viewerId, now = Date.now()) {
   const isOwnerDraft = Boolean(viewerId && event.status === "Draft" && String(event.createdByUserId || "") === String(viewerId));
-  const endedAt = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
+  const endedAt = eventEndDate(event)?.getTime() ?? NaN;
   const isOwnerRecentEndedEvent = Boolean(viewerId
     && event.status !== "Cancelled"
     && String(event.createdByUserId || "") === String(viewerId)
@@ -2203,6 +2219,12 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
       },
       {
         status: { $in: ["Published", "Live"] },
+        startsAt: { $gte: recentOwnerHistoryStart },
+        endsAt: null,
+        "record.endTime": { $in: [null, ""] }
+      },
+      {
+        status: { $in: ["Published", "Live"] },
         endsAt: { $lte: new Date(now) },
         startsAt: { $ne: null },
         $expr: { $gt: ["$endsAt", "$startsAt"] },
@@ -2214,6 +2236,7 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
       visibilityFilters.push(
         { ownerUserId: String(viewerId), status: "Draft" },
         { ownerUserId: String(viewerId), status: { $ne: "Cancelled" }, startsAt: { $ne: null }, endsAt: { $gt: recentOwnerHistoryStart, $lte: new Date(now) }, $expr: { $gt: ["$endsAt", "$startsAt"] } },
+        { ownerUserId: String(viewerId), status: { $ne: "Cancelled" }, startsAt: { $gte: recentOwnerHistoryStart, $lte: new Date(now) }, endsAt: null, "record.endTime": { $in: [null, ""] } },
         { ownerUserId: String(viewerId), status: "Cancelled", "record.cancelledAt": { $gte: recentOwnerHistoryStart.toISOString() } }
       );
     }
@@ -2248,6 +2271,7 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
   }
   const events = records.map((item) => item.record && ({
     ...item.record,
+    manuallyEndedAt: item.manuallyEndedAt || item.record.manuallyEndedAt || null,
     requiresCustomRegistration: item.requiresCustomRegistration ?? item.record.requiresCustomRegistration ?? false,
     registrationFields: item.registrationFields ?? item.record.registrationFields ?? [],
     revision: isValidEventRevision(item.revision) ? item.revision : isValidEventRevision(item.record.revision) ? item.record.revision : 1
@@ -4516,7 +4540,7 @@ app.post("/api/events/:eventId/recap-prompt-dismissal", async (request, response
     if (!event || String(event.createdByUserId || "") !== userId) {
       return response.status(404).json({ error: "This event is not available in your organizer profile." });
     }
-    const endedAt = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
+    const endedAt = eventEndDate(event)?.getTime() ?? NaN;
     if (!Number.isFinite(endedAt) || endedAt > Date.now() || Date.now() - endedAt > 7 * 24 * 60 * 60_000) {
       return response.status(409).json({ error: "The recap prompt can only be dismissed during the seven days after an event ends." });
     }
@@ -4562,9 +4586,9 @@ app.get("/api/events/engagement", async (request, response) => {
           && (event.status === "Cancelled"
             ? Number.isFinite(new Date(event.cancelledAt || "").getTime())
               && Date.now() - new Date(event.cancelledAt).getTime() <= 7 * 24 * 60 * 60_000
-            : Number.isFinite(parseCampusDateTime(event.endTime)?.getTime())
-              && parseCampusDateTime(event.endTime).getTime() <= Date.now()
-              && Date.now() - parseCampusDateTime(event.endTime).getTime() <= 7 * 24 * 60 * 60_000)));
+            : Number.isFinite(eventEndDate(event)?.getTime())
+              && eventEndDate(event).getTime() <= Date.now()
+              && Date.now() - eventEndDate(event).getTime() <= 7 * 24 * 60 * 60_000)));
     const ownerEvents = viewerId
       ? eligibleEvents.filter((event) => String(event.createdByUserId || "") === viewerId)
       : [];
@@ -4670,6 +4694,29 @@ function eventStartDate(event) {
     ? `${String(event.date).slice(0, 10)}T${time.length === 5 ? `${time}:00` : time}`
     : time || event?.date || "";
   return parseCampusDateTime(candidate);
+}
+
+function eventEndDate(event) {
+  const manualEnd = parseCampusDateTime(event?.manuallyEndedAt);
+  return manualEnd || eventScheduledEndDate(event);
+}
+
+function eventScheduledEndDate(event) {
+  const explicitEnd = parseCampusDateTime(event?.endTime);
+  if (explicitEnd) return explicitEnd;
+  const start = eventStartDate(event);
+  if (!start) return null;
+  const campusDateParts = new Intl.DateTimeFormat("en", {
+    timeZone: "Africa/Lagos",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(start);
+  const campusDate = Object.fromEntries(campusDateParts
+    .filter((part) => ["year", "month", "day"].includes(part.type))
+    .map(({ type, value }) => [type, value]));
+  const date = `${campusDate.year}-${campusDate.month}-${campusDate.day}`;
+  return parseCampusDateTime(`${date}T23:59:59.999`);
 }
 
 function escapeRegex(value) {
@@ -5184,6 +5231,67 @@ const updateEventHandler = async (request, response) => {
 app.patch("/api/events/:eventId", eventMutationRateLimit, updateEventHandler);
 app.put("/api/events/:eventId", eventMutationRateLimit, updateEventHandler);
 
+app.post("/api/events/:eventId/end", eventMutationRateLimit, async (request, response) => {
+  try {
+    const user = request.rateLimitUser || await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in before ending an event." });
+    const event = await findStoredEvent(request.params.eventId);
+    if (!event) return response.status(404).json({ error: "Event not found." });
+    if (String(event.createdByUserId || "") !== String(user._id || user.id)) {
+      return response.status(403).json({ error: "Only the event organizer can end this event." });
+    }
+    if (!["Published", "Live"].includes(event.status)) {
+      return response.status(409).json({ error: "Only a published event can be ended." });
+    }
+    if (event.manuallyEndedAt || (eventEndDate(event)?.getTime() ?? NaN) <= Date.now()) {
+      return response.status(409).json({ error: "This event has already ended." });
+    }
+    const expectedRevision = request.body?.expectedRevision;
+    if (!isValidEventRevision(expectedRevision)) {
+      return response.status(428).json({
+        code: "EVENT_VERSION_REQUIRED",
+        error: "Reload the latest event before ending it."
+      });
+    }
+    const now = new Date();
+    const updated = {
+      ...event,
+      manuallyEndedAt: now.toISOString(),
+      updatedAt: now.toISOString()
+    };
+    await storeEvent(updated, [
+      createNotificationOutboxIntent("event-state-changed", updated, { version: updated.updatedAt })
+    ], { expectedRevision });
+    let reminderWarning = "";
+    if (isMongoConnected()) {
+      try {
+        await NotificationJob.updateMany({
+          eventId: String(event.id),
+          status: { $in: ["pending", "processing"] },
+          kind: { $in: ["rsvp-reminder-1h", "rsvp-reminder-30m", "rsvp-reminder-start", "custom-reminder"] }
+        }, { $set: { status: "cancelled", leaseUntil: null, lastError: "Event ended by its organizer." } }).exec();
+      } catch (error) {
+        console.error("Event ended, but queued attendee reminders could not be cancelled.", error);
+        reminderWarning = "The event ended, but some queued reminders could not be cancelled yet.";
+      }
+    }
+    return response.json({
+      event: toPublicEvent(updated),
+      message: "Event ended.",
+      ...(reminderWarning ? { warning: reminderWarning } : {})
+    });
+  } catch (error) {
+    if (error.code === "EVENT_VERSION_CONFLICT") {
+      return response.status(409).json({ code: error.code, error: error.message });
+    }
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Your session is no longer valid." });
+    }
+    console.error("Organizer could not end the event.", error);
+    return response.status(500).json({ error: "Unable to end this event right now." });
+  }
+});
+
 app.delete("/api/events/:eventId", async (request, response) => {
   try {
     const user = await getAuthenticatedUser(request);
@@ -5193,7 +5301,7 @@ app.delete("/api/events/:eventId", async (request, response) => {
     if (String(event.createdByUserId || "") !== String(user._id || user.id)) {
       return response.status(403).json({ error: "Only the account that created this event can delete it." });
     }
-    const eventEnded = (parseCampusDateTime(event.endTime)?.getTime() ?? NaN) <= Date.now();
+    const eventEnded = (eventEndDate(event)?.getTime() ?? NaN) <= Date.now();
     if (["Published", "Live"].includes(event.status) && !eventEnded) {
       const cancelledAt = new Date();
       const cancelledEvent = {
@@ -5318,7 +5426,7 @@ app.post("/api/events/:eventId/recap-photos", recapUploadRateLimit, (request, re
     if (String(event.createdByUserId || "") !== String(user._id || user.id)) {
       return response.status(403).json({ error: "Only the event organizer can upload recap photos." });
     }
-    const eventEnd = parseCampusDateTime(event.endTime);
+    const eventEnd = eventEndDate(event);
     if (!eventEnd || eventEnd.getTime() > Date.now()
       || Date.now() - eventEnd.getTime() > 7 * 24 * 60 * 60_000) {
       return response.status(409).json({ error: "Recap photos can be uploaded after the event ends and for up to seven days." });
@@ -5499,7 +5607,7 @@ app.post("/api/events/:eventId/report", eventReportRateLimit, async (request, re
             `Category: ${event.category}`,
             `Venue: ${event.venue}`,
             `Starts: ${event.date}`,
-            `Ends: ${event.endTime}`,
+            `Ends: ${event.endTime || "11:59 PM WAT on the start date"}`,
             `Reports: ${reportCase.reporterIds.length}`,
             "",
             `Open the event in FUTApulse: ${reportUrl.toString()}`,
@@ -5590,6 +5698,9 @@ app.post("/api/events/:eventId/register", eventInteractionRateLimit, async (requ
     if (!event || !["Published", "Live"].includes(event.status)) {
       return response.status(404).json({ error: "This event is no longer available for registration." });
     }
+    if (!isWithinEventDisplayWindow(event)) {
+      return response.status(409).json({ error: "Registration is closed because this event has ended." });
+    }
     if (!event.requiresCustomRegistration) {
       return response.status(409).json({ error: "This event does not require custom registration." });
     }
@@ -5608,8 +5719,28 @@ app.post("/api/events/:eventId/register", eventInteractionRateLimit, async (requ
       const session = await mongoose.startSession();
       try {
         await session.withTransaction(async () => {
+          const currentEventDocument = await EventRecord.findOne({ eventId })
+            .select("_id status record manuallyEndedAt")
+            .session(session)
+            .lean()
+            .exec();
+          if (!currentEventDocument) {
+            const unavailable = new Error("This event is no longer available for registration.");
+            unavailable.code = "EVENT_REGISTRATION_UNAVAILABLE";
+            throw unavailable;
+          }
+          const currentEvent = {
+            ...currentEventDocument.record,
+            status: currentEventDocument.status,
+            manuallyEndedAt: currentEventDocument.manuallyEndedAt || currentEventDocument.record?.manuallyEndedAt
+          };
+          if (!["Published", "Live"].includes(currentEvent.status) || !isWithinEventDisplayWindow(currentEvent)) {
+            const closed = new Error("Registration is closed because this event has ended.");
+            closed.code = "EVENT_REGISTRATION_CLOSED";
+            throw closed;
+          }
           [registration] = await EventRegistration.create([{
-            eventId: eventDocument._id,
+            eventId: currentEventDocument._id,
             userId: new mongoose.Types.ObjectId(userId),
             answers: validatedAnswers.value,
             createdAt: now
@@ -5626,6 +5757,12 @@ app.post("/api/events/:eventId/register", eventInteractionRateLimit, async (requ
       } catch (error) {
         if (error.code === 11000) {
           return response.status(409).json({ error: "You are already registered for this event." });
+        }
+        if (error.code === "EVENT_REGISTRATION_UNAVAILABLE") {
+          return response.status(404).json({ error: error.message });
+        }
+        if (error.code === "EVENT_REGISTRATION_CLOSED") {
+          return response.status(409).json({ error: error.message });
         }
         throw error;
       } finally {
@@ -5780,6 +5917,10 @@ app.patch("/api/events/:eventId/engagement", eventInteractionRateLimit, async (r
   if (isMongoConnected()) {
     const event = await findStoredEvent(eventId);
     if (!event) return response.status(404).json({ error: "Event not found." });
+    if (type === "rsvp" && enabled
+      && (!["Published", "Live"].includes(event.status) || !isWithinEventDisplayWindow(event))) {
+      return response.status(409).json({ error: "Attendance can no longer be changed because this event has ended." });
+    }
     if (type === "rsvp" && enabled && event.requiresCustomRegistration) {
       return response.status(409).json({
         code: "CUSTOM_REGISTRATION_REQUIRED",
@@ -5848,6 +5989,10 @@ app.patch("/api/events/:eventId/engagement", eventInteractionRateLimit, async (r
   const eventIndex = database.events.findIndex((item) => String(item.id) === eventId);
   if (eventIndex < 0) return response.status(404).json({ error: "Event not found." });
   const event = database.events[eventIndex];
+  if (type === "rsvp" && enabled
+    && (!["Published", "Live"].includes(event.status) || !isWithinEventDisplayWindow(event))) {
+    return response.status(409).json({ error: "Attendance can no longer be changed because this event has ended." });
+  }
   if (type === "rsvp" && enabled && event.requiresCustomRegistration) {
     return response.status(409).json({
       code: "CUSTOM_REGISTRATION_REQUIRED",
@@ -5984,7 +6129,7 @@ app.get("/api/events/:eventId", async (request, response) => {
     const event = await findStoredEvent(request.params.eventId);
     if (!event) return response.status(404).json({ error: "Event not found." });
     const isOwner = Boolean(viewerId && String(event.createdByUserId || "") === viewerId);
-    const eventEnd = parseCampusDateTime(event.endTime)?.getTime() ?? NaN;
+    const eventEnd = eventEndDate(event)?.getTime() ?? NaN;
     const ownerEndedRecently = isOwner && Number.isFinite(eventEnd)
       && event.status !== "Cancelled"
       && eventEnd <= Date.now()
@@ -6274,7 +6419,7 @@ app.get("/sitemap.xml", async (request, response) => {
     const now = Date.now();
     const events = (await listStoredEvents()).filter((event) =>
       ["Published", "Live"].includes(event.status)
-      && (parseCampusDateTime(event.endTime)?.getTime() ?? NaN) > now
+      && (eventEndDate(event)?.getTime() ?? NaN) > now
       && Number.isFinite(eventStartDate(event)?.getTime())
     );
     const staticUrls = ["/", "/about", "/privacy", "/terms", "/guidelines", "/contact"];
@@ -6473,6 +6618,9 @@ module.exports = {
   buildRsvpReminderSchedule,
   buildCriticalEventUpdateDetails,
   parseCampusDateTime,
+  eventEndDate,
+  isWithinEventDisplayWindow,
+  eventAudienceMatchesLevel,
   isNotificationProfileEligible,
   isAllowedWebPushEndpoint,
   isTransientPushFailure,
