@@ -1940,48 +1940,57 @@ function FutaPulseApp() {
   useEffect(() => {
     if (activeTab !== 'home' || expandedHomeCategory || !documentVisible) return undefined
 
-    const timers = []
-    homeCategories.forEach(({ id, events }) => {
-      const trackId = `category-${id}`
-      const track = categoryCarouselRefs.current[id]
-      if (events.length <= 2 || !track || pausedAutoScrollTracks[trackId]) return
+    const tracks = homeCategories
+      .filter(({ events }) => events.length > 2)
+      .map(({ id, events }) => ({
+        element: categoryCarouselRefs.current[id],
+        originalCount: events.length,
+      }))
+      .filter(({ element }) => element)
+    if (!tracks.length) return undefined
 
-      const advanceCarousel = () => {
-        const cards = Array.from(track.children)
-        if (cards.length <= events.length) return
-        const trackBounds = track.getBoundingClientRect()
-        if (trackBounds.bottom <= 0 || trackBounds.top >= window.innerHeight
-          || trackBounds.right <= 0 || trackBounds.left >= window.innerWidth) return
-
-        const trackLeft = track.getBoundingClientRect().left
-        let currentIndex = 0
-        let closestDistance = Number.POSITIVE_INFINITY
-        cards.forEach((card, index) => {
-          const distance = Math.abs(card.getBoundingClientRect().left - trackLeft)
-          if (distance < closestDistance) {
-            closestDistance = distance
-            currentIndex = index
-          }
+    const visibleTracks = new Set()
+    const observer = typeof IntersectionObserver === 'undefined'
+      ? null
+      : new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) visibleTracks.add(entry.target)
+          else visibleTracks.delete(entry.target)
         })
-
-        if (currentIndex >= events.length) {
-          const firstCard = cards[0]
-          const firstClone = cards[events.length]
-          track.scrollLeft += firstCard.getBoundingClientRect().left - firstClone.getBoundingClientRect().left
-          return
-        }
-
-        const nextCard = cards[currentIndex + 1]
-        if (!nextCard) return
-        const nextLeft = track.scrollLeft + nextCard.getBoundingClientRect().left - trackLeft
-        track.scrollTo({ left: nextLeft, behavior: 'smooth' })
-      }
-
-      timers.push(window.setInterval(advanceCarousel, 5000))
+      }, { threshold: 0.01 })
+    tracks.forEach(({ element }) => {
+      if (observer) observer.observe(element)
+      else visibleTracks.add(element)
     })
 
-    return () => timers.forEach((timer) => window.clearInterval(timer))
-  }, [activeTab, expandedHomeCategory, homeCategories, pausedAutoScrollTracks, documentVisible])
+    let previousFrame = 0
+    let animationFrame = 0
+    const animateTracks = (now) => {
+      const elapsed = previousFrame ? Math.min(now - previousFrame, 50) : 0
+      previousFrame = now
+
+      tracks.forEach(({ element, originalCount }) => {
+        if (!visibleTracks.has(element)) return
+        const firstCard = element.children[0]
+        const firstClone = element.children[originalCount]
+        if (!firstCard || !firstClone) return
+
+        const loopWidth = firstClone.getBoundingClientRect().left - firstCard.getBoundingClientRect().left
+        if (loopWidth <= 0) return
+
+        element.scrollLeft += elapsed * 0.026
+        if (element.scrollLeft >= loopWidth) element.scrollLeft -= loopWidth
+      })
+
+      animationFrame = window.requestAnimationFrame(animateTracks)
+    }
+    animationFrame = window.requestAnimationFrame(animateTracks)
+
+    return () => {
+      window.cancelAnimationFrame(animationFrame)
+      observer?.disconnect()
+    }
+  }, [activeTab, expandedHomeCategory, homeCategories, documentVisible])
   const remindEventIds = useCallback((id, enabled) => {
     const eventId = String(id)
     setReminderIds((current) => {
@@ -3697,17 +3706,16 @@ function FutaPulseApp() {
                         {category.events.length
                           ? <div
                             ref={(node) => { categoryCarouselRefs.current[category.id] = node }}
-                            {...autoScrollInteractionProps(`category-${category.id}`)}
-                            className="home-event-track"
+                            className="home-event-track home-category-auto-track"
                             aria-label={`${category.label} events`}
                           >{category.events.map((event) => <EventPreview key={getEventId(event)} homeVariant="home-category-preview" event={event} onView={recordEventView} onOpen={() => openCategoryFeed(event.category, getEventId(event))} />)}
-                            {category.events.length > 2 && <EventPreview
-                              key={`loop-${getEventId(category.events[0])}`}
+                            {category.events.length > 2 && category.events.slice(0, 2).map((event) => <EventPreview
+                              key={`loop-${getEventId(event)}`}
                               homeVariant="home-category-preview"
-                              event={category.events[0]}
-                              onOpen={() => openCategoryFeed(category.events[0].category, getEventId(category.events[0]))}
+                              event={event}
+                              onOpen={() => openCategoryFeed(event.category, getEventId(event))}
                               isCarouselClone
-                            />}
+                            />)}
                           </div>
                           : <div className="home-category-empty-track"><div className="home-category-empty-card"><span className="home-category-empty-mark"><Sparkles size={18} aria-hidden="true" /></span><strong>No {category.label} events yet</strong><span>Check back as campus events are added.</span></div></div>}
                       </section>

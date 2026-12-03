@@ -855,9 +855,12 @@ button {
 }
 
 .event-banner-viewer-backdrop {
-  position: fixed;
-  z-index: 2600;
-  inset: 0;
+  position: absolute;
+  z-index: 60;
+  top: calc(var(--header-height) + env(safe-area-inset-top, 0px));
+  right: 0;
+  bottom: calc(var(--navbar-height) + env(safe-area-inset-bottom, 0px));
+  left: 0;
   display: grid;
   place-items: center;
   background: rgba(2, 6, 23, 0.97);
@@ -1785,6 +1788,7 @@ button {
   scrollbar-width: none;
   overscroll-behavior-inline: contain;
 }
+.home-category-auto-track { scroll-snap-type: none; }
 .home-event-track::-webkit-scrollbar { display: none; }
 .home-event-track .event-card-preview { flex-basis: min(76%, 290px); }
 .home-event-track .native-ad-card-compact { flex: 0 0 min(62%, 250px); min-width: 180px; }

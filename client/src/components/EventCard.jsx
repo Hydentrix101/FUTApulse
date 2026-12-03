@@ -112,6 +112,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
   const [isTurnoutOpen, setIsTurnoutOpen] = useState(false)
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false)
   const [isBannerViewerOpen, setIsBannerViewerOpen] = useState(false)
+  const [bannerViewerPortalTarget, setBannerViewerPortalTarget] = useState(null)
   const [shareFeedback, setShareFeedback] = useState('')
   const [currentTime, setCurrentTime] = useState(() => Date.now())
   const [isVisible, setIsVisible] = useState(false)
@@ -301,6 +302,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
         keyEvent.preventDefault()
         keyEvent.stopPropagation()
         setIsBannerViewerOpen(false)
+        setBannerViewerPortalTarget(null)
       } else if (keyEvent.key === 'Tab') {
         keyEvent.preventDefault()
         const activeElement = document.activeElement
@@ -458,6 +460,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
               clickEvent.preventDefault()
               clickEvent.stopPropagation()
               bannerViewerTriggerRef.current = clickEvent.currentTarget
+              setBannerViewerPortalTarget(clickEvent.currentTarget.closest('.app-frame') || document.body)
               setIsBannerViewerOpen(true)
             }}
           >
@@ -627,12 +630,15 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
         </button>
       )}
     </article>
-    {isBannerViewerOpen && createPortal(
+    {isBannerViewerOpen && bannerViewerPortalTarget && createPortal(
       <div
         className="event-banner-viewer-backdrop"
         role="presentation"
         onClick={(clickEvent) => {
-          if (clickEvent.target === clickEvent.currentTarget) setIsBannerViewerOpen(false)
+          if (clickEvent.target === clickEvent.currentTarget) {
+            setIsBannerViewerOpen(false)
+            setBannerViewerPortalTarget(null)
+          }
         }}
       >
         <section
@@ -646,7 +652,10 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
             type="button"
             className="event-banner-viewer-back"
             aria-label="Back to event"
-            onClick={() => setIsBannerViewerOpen(false)}
+            onClick={() => {
+              setIsBannerViewerOpen(false)
+              setBannerViewerPortalTarget(null)
+            }}
           >
             <ArrowLeft size={19} aria-hidden="true" />
             <span>Back to event</span>
@@ -656,7 +665,10 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
             type="button"
             className="event-banner-viewer-close"
             aria-label="Close full-screen event image"
-            onClick={() => setIsBannerViewerOpen(false)}
+            onClick={() => {
+              setIsBannerViewerOpen(false)
+              setBannerViewerPortalTarget(null)
+            }}
           >
             <X size={22} aria-hidden="true" />
           </button>
@@ -667,12 +679,13 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
             onError={() => {
               setUnavailableBannerSource(bannerSource)
               setIsBannerViewerOpen(false)
+              setBannerViewerPortalTarget(null)
             }}
           />
           <p className="event-banner-viewer-caption">{title}</p>
         </section>
       </div>,
-      document.body,
+      bannerViewerPortalTarget,
     )}
     </>
   )
