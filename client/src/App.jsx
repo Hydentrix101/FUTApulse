@@ -608,6 +608,7 @@ function FutaPulseApp() {
   const categoryFilterButtonRefs = useRef({})
   const skipFilterAutoCenterRef = useRef(false)
   const hotCarouselRef = useRef(null)
+  const categoryCarouselRefs = useRef({})
   const reminderCarouselRefs = useRef({})
   const autoScrollResumeTimersRef = useRef({})
   const [pausedAutoScrollTracks, setPausedAutoScrollTracks] = useState({})
@@ -1939,6 +1940,39 @@ function FutaPulseApp() {
     const timer = window.setInterval(advanceCarousel, 5000)
     return () => window.clearInterval(timer)
   }, [activeTab, expandedHomeCategory, hotCarouselKey, search, searchFocused, pausedAutoScrollTracks.hot, documentVisible])
+
+  useEffect(() => {
+    if (activeTab !== 'home' || expandedHomeCategory || !documentVisible) return undefined
+
+    const timers = []
+    homeCategories.forEach(({ id, events }) => {
+      const trackId = `category-${id}`
+      const track = categoryCarouselRefs.current[id]
+      if (events.length <= 2 || !track || pausedAutoScrollTracks[trackId]) return
+
+      const advanceCarousel = () => {
+        const cards = Array.from(track.children)
+        if (cards.length <= 2) return
+        const trackLeft = track.getBoundingClientRect().left
+        let currentIndex = 0
+        let closestDistance = Number.POSITIVE_INFINITY
+        cards.forEach((card, index) => {
+          const distance = Math.abs(card.getBoundingClientRect().left - trackLeft)
+          if (distance < closestDistance) {
+            closestDistance = distance
+            currentIndex = index
+          }
+        })
+        const nextCard = cards[(currentIndex + 1) % cards.length]
+        const nextLeft = track.scrollLeft + nextCard.getBoundingClientRect().left - trackLeft
+        track.scrollTo({ left: nextLeft, behavior: 'smooth' })
+      }
+
+      timers.push(window.setInterval(advanceCarousel, 5000))
+    })
+
+    return () => timers.forEach((timer) => window.clearInterval(timer))
+  }, [activeTab, expandedHomeCategory, homeCategories, pausedAutoScrollTracks, documentVisible])
   const remindEventIds = useCallback((id, enabled) => {
     const eventId = String(id)
     setReminderIds((current) => {
@@ -3652,7 +3686,12 @@ function FutaPulseApp() {
                       <section className="feed-section home-category-section" ref={(node) => { homeSectionRefs.current[category.id] = node }}>
                         <h2 className="home-row-heading"><button type="button" className={`home-row-button home-category-heading home-category-heading-${category.id}`} aria-label={`Show all ${category.label} events, ${category.events.length} ${category.events.length === 1 ? 'event' : 'events'}`} onClick={() => openCategoryFeed(category.id)}><span className="home-row-button-title">{category.label}</span><span className="home-row-count">{category.events.length} {category.events.length === 1 ? 'event' : 'events'}</span><span className="home-row-arrow-area"><ChevronRight size={22} /></span></button></h2>
                         {category.events.length
-                          ? <div className="home-event-track">{category.events.slice(0, 8).map((event) => <EventPreview key={getEventId(event)} homeVariant="home-category-preview" event={event} onView={recordEventView} onOpen={() => openCategoryFeed(event.category, getEventId(event))} />)}</div>
+                          ? <div
+                            ref={(node) => { categoryCarouselRefs.current[category.id] = node }}
+                            {...autoScrollInteractionProps(`category-${category.id}`)}
+                            className="home-event-track"
+                            aria-label={`${category.label} events`}
+                          >{category.events.map((event) => <EventPreview key={getEventId(event)} homeVariant="home-category-preview" event={event} onView={recordEventView} onOpen={() => openCategoryFeed(event.category, getEventId(event))} />)}</div>
                           : <div className="home-category-empty-track"><div className="home-category-empty-card"><span className="home-category-empty-mark"><Sparkles size={18} aria-hidden="true" /></span><strong>No {category.label} events yet</strong><span>Check back as campus events are added.</span></div></div>}
                       </section>
                       {(categoryIndex + 1) % 2 === 0 && (category.events.length > 0 || homeCategories[categoryIndex - 1]?.events.length > 0) && <AdSlot placement="home-category-pairs" onHouseAction={() => notify('Sponsored links will be available when ad partners are configured.', 'info')} />}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, MessageCircle, Share2, TriangleAlert, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
 import CountdownPill from './CountdownPill'
 import { isPublicRecapVisible } from '../utils/eventVisibility'
 import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from '../utils/campusTime'
@@ -626,7 +627,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
         </button>
       )}
     </article>
-    {isBannerViewerOpen && (
+    {isBannerViewerOpen && createPortal(
       <div
         className="event-banner-viewer-backdrop"
         role="presentation"
@@ -670,7 +671,8 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
           />
           <p className="event-banner-viewer-caption">{title}</p>
         </section>
-      </div>
+      </div>,
+      document.body,
     )}
     </>
   )
