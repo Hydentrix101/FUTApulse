@@ -424,7 +424,7 @@ async function apiRequest(endpoint, options = {}, token = '') {
   return result
 }
 
-function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
+function EventPreview({ event, onOpen, onView, homeVariant = '', isCarouselClone = false }) {
   const previewRef = useRef(null)
   const category = CATEGORY_DATA.find((item) => item.id === event.category)
   const [avatarFailed, setAvatarFailed] = useState(false)
@@ -446,7 +446,7 @@ function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
 
   useEffect(() => {
     const preview = previewRef.current
-    if (!preview || !onView || typeof IntersectionObserver === 'undefined') return undefined
+    if (isCarouselClone || !preview || !onView || typeof IntersectionObserver === 'undefined') return undefined
     const observer = new IntersectionObserver((entries) => {
       if (entries.some(isMeaningfullyVisible)) {
         onView(String(eventId))
@@ -455,15 +455,15 @@ function EventPreview({ event, onOpen, onView, homeVariant = '' }) {
     }, { threshold: EVENT_VIEW_THRESHOLDS })
     observer.observe(preview)
     return () => observer.disconnect()
-  }, [eventId, onView])
+  }, [eventId, isCarouselClone, onView])
 
   return (
-    <article ref={previewRef} className={`event-card-preview ${event.category || 'social'}-platform ${homeVariant ? `home-preview ${homeVariant}` : ''}`} onClick={onOpen} onKeyDown={(keyEvent) => {
+    <article ref={previewRef} className={`event-card-preview ${event.category || 'social'}-platform ${homeVariant ? `home-preview ${homeVariant}` : ''}`} aria-hidden={isCarouselClone || undefined} onClick={onOpen} onKeyDown={(keyEvent) => {
       if (keyEvent.key === 'Enter' || keyEvent.key === ' ') {
         keyEvent.preventDefault()
         onOpen()
       }
-    }} tabIndex={0} role="button" aria-label={`Event preview for ${event.title}`}>
+    }} tabIndex={isCarouselClone ? -1 : 0} role="button" aria-label={`Event preview for ${event.title}`}>
       {homeVariant === 'home-featured-preview' ? (
         <>
           <div className="home-featured-banner" style={bannerSource ? { backgroundImage: `linear-gradient(90deg, rgba(2,6,23,.94), rgba(2,6,23,.64) 54%, rgba(2,6,23,.22)), url("${bannerSource}")` } : undefined}>
@@ -823,21 +823,17 @@ function FutaPulseApp() {
     autoScrollResumeTimersRef.current[trackId] = window.setTimeout(() => {
       setPausedAutoScrollTracks((current) => current[trackId] ? { ...current, [trackId]: false } : current)
       delete autoScrollResumeTimersRef.current[trackId]
-    }, 6500)
+    }, 1800)
   }, [])
 
   const autoScrollInteractionProps = (trackId) => ({
-    onPointerEnter: (event) => { if (event.pointerType === 'mouse') pauseAutoScroll(trackId) },
-    onPointerLeave: (event) => { if (event.pointerType === 'mouse' && !event.buttons) resumeAutoScroll(trackId) },
     onPointerDown: () => pauseAutoScroll(trackId),
-    onPointerUp: (event) => { if (event.pointerType !== 'mouse' || !event.currentTarget.matches(':hover')) resumeAutoScroll(trackId) },
-    onPointerCancel: (event) => { if (event.pointerType === 'mouse') resumeAutoScroll(trackId) },
+    onPointerUp: () => resumeAutoScroll(trackId),
+    onPointerCancel: () => resumeAutoScroll(trackId),
     onTouchStart: () => pauseAutoScroll(trackId),
     onTouchEnd: () => resumeAutoScroll(trackId),
     onTouchCancel: () => resumeAutoScroll(trackId),
     onWheel: () => { pauseAutoScroll(trackId); resumeAutoScroll(trackId) },
-    onFocusCapture: () => pauseAutoScroll(trackId),
-    onBlurCapture: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) resumeAutoScroll(trackId) },
   })
 
   const handleTourStepChange = useCallback((stepId) => {
@@ -1952,7 +1948,11 @@ function FutaPulseApp() {
 
       const advanceCarousel = () => {
         const cards = Array.from(track.children)
-        if (cards.length <= 2) return
+        if (cards.length <= events.length) return
+        const trackBounds = track.getBoundingClientRect()
+        if (trackBounds.bottom <= 0 || trackBounds.top >= window.innerHeight
+          || trackBounds.right <= 0 || trackBounds.left >= window.innerWidth) return
+
         const trackLeft = track.getBoundingClientRect().left
         let currentIndex = 0
         let closestDistance = Number.POSITIVE_INFINITY
@@ -1963,7 +1963,16 @@ function FutaPulseApp() {
             currentIndex = index
           }
         })
-        const nextCard = cards[(currentIndex + 1) % cards.length]
+
+        if (currentIndex >= events.length) {
+          const firstCard = cards[0]
+          const firstClone = cards[events.length]
+          track.scrollLeft += firstCard.getBoundingClientRect().left - firstClone.getBoundingClientRect().left
+          return
+        }
+
+        const nextCard = cards[currentIndex + 1]
+        if (!nextCard) return
         const nextLeft = track.scrollLeft + nextCard.getBoundingClientRect().left - trackLeft
         track.scrollTo({ left: nextLeft, behavior: 'smooth' })
       }
@@ -3691,7 +3700,15 @@ function FutaPulseApp() {
                             {...autoScrollInteractionProps(`category-${category.id}`)}
                             className="home-event-track"
                             aria-label={`${category.label} events`}
-                          >{category.events.map((event) => <EventPreview key={getEventId(event)} homeVariant="home-category-preview" event={event} onView={recordEventView} onOpen={() => openCategoryFeed(event.category, getEventId(event))} />)}</div>
+                          >{category.events.map((event) => <EventPreview key={getEventId(event)} homeVariant="home-category-preview" event={event} onView={recordEventView} onOpen={() => openCategoryFeed(event.category, getEventId(event))} />)}
+                            {category.events.length > 2 && <EventPreview
+                              key={`loop-${getEventId(category.events[0])}`}
+                              homeVariant="home-category-preview"
+                              event={category.events[0]}
+                              onOpen={() => openCategoryFeed(category.events[0].category, getEventId(category.events[0]))}
+                              isCarouselClone
+                            />}
+                          </div>
                           : <div className="home-category-empty-track"><div className="home-category-empty-card"><span className="home-category-empty-mark"><Sparkles size={18} aria-hidden="true" /></span><strong>No {category.label} events yet</strong><span>Check back as campus events are added.</span></div></div>}
                       </section>
                       {(categoryIndex + 1) % 2 === 0 && (category.events.length > 0 || homeCategories[categoryIndex - 1]?.events.length > 0) && <AdSlot placement="home-category-pairs" onHouseAction={() => notify('Sponsored links will be available when ad partners are configured.', 'info')} />}
