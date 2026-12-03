@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, MessageCircle, Share2, TriangleAlert, X } from 'lucide-react'
+import { ArrowLeft, Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, MessageCircle, Share2, TriangleAlert, X } from 'lucide-react'
 import CountdownPill from './CountdownPill'
 import { isPublicRecapVisible } from '../utils/eventVisibility'
 import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from '../utils/campusTime'
@@ -104,6 +104,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
   const lastChatLaunchRef = useRef(0)
   const chatTouchStartRef = useRef(null)
   const bannerViewerTriggerRef = useRef(null)
+  const bannerViewerBackRef = useRef(null)
   const bannerViewerCloseRef = useRef(null)
   const hasTrackedViewRef = useRef(false)
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false)
@@ -293,7 +294,7 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
     if (!isBannerViewerOpen) return undefined
     const previousBodyOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-    bannerViewerCloseRef.current?.focus()
+    bannerViewerBackRef.current?.focus()
     const onViewerKeyDown = (keyEvent) => {
       if (keyEvent.key === 'Escape') {
         keyEvent.preventDefault()
@@ -301,7 +302,11 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
         setIsBannerViewerOpen(false)
       } else if (keyEvent.key === 'Tab') {
         keyEvent.preventDefault()
-        bannerViewerCloseRef.current?.focus()
+        const activeElement = document.activeElement
+        const nextControl = keyEvent.shiftKey
+          ? activeElement === bannerViewerBackRef.current ? bannerViewerCloseRef.current : bannerViewerBackRef.current
+          : activeElement === bannerViewerCloseRef.current ? bannerViewerBackRef.current : bannerViewerCloseRef.current
+        nextControl?.focus()
       }
     }
     document.addEventListener('keydown', onViewerKeyDown, true)
@@ -467,14 +472,6 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
           </button>
         )}
       </div>
-
-      {!isCancelled && (
-        <div className="event-chat-translucent-peek" aria-hidden="true">
-          <span className="event-chat-peek-label">{chatSummary.isPinned ? 'PINNED DISCUSSION' : 'EVENT DISCUSSION'}</span>
-          <p>{chatPreview || 'Ask a question or join the vibe…'}</p>
-          <span className="event-chat-peek-glow" />
-        </div>
-      )}
 
       <div className="text-center">
         <p className={`event-description text-sm font-bold leading-5 text-slate-200 ${isDescriptionExpanded ? '' : 'line-clamp-2'}`}>
@@ -643,6 +640,16 @@ function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, vi
           aria-modal="true"
           aria-label={`${title} event image`}
         >
+          <button
+            ref={bannerViewerBackRef}
+            type="button"
+            className="event-banner-viewer-back"
+            aria-label="Back to event"
+            onClick={() => setIsBannerViewerOpen(false)}
+          >
+            <ArrowLeft size={19} aria-hidden="true" />
+            <span>Back to event</span>
+          </button>
           <button
             ref={bannerViewerCloseRef}
             type="button"
