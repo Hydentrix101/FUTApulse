@@ -1963,31 +1963,56 @@ function FutaPulseApp() {
       else visibleTracks.add(element)
     })
 
-    let previousFrame = 0
-    let animationFrame = 0
-    const animateTracks = (now) => {
-      const elapsed = previousFrame ? Math.min(now - previousFrame, 50) : 0
-      previousFrame = now
-
+    const resetTimers = new Set()
+    const advanceTracks = () => {
       tracks.forEach(({ element, originalCount }) => {
         if (!visibleTracks.has(element)) return
-        const firstCard = element.children[0]
-        const firstClone = element.children[originalCount]
-        if (!firstCard || !firstClone) return
+        const cards = Array.from(element.children)
+        const firstCard = cards[0]
+        const firstClone = cards[originalCount]
+        if (cards.length <= originalCount || !firstCard || !firstClone) return
+
+        const trackLeft = element.getBoundingClientRect().left
+        let currentIndex = 0
+        let closestDistance = Number.POSITIVE_INFINITY
+        cards.forEach((card, index) => {
+          const distance = Math.abs(card.getBoundingClientRect().left - trackLeft)
+          if (distance < closestDistance) {
+            closestDistance = distance
+            currentIndex = index
+          }
+        })
 
         const loopWidth = firstClone.getBoundingClientRect().left - firstCard.getBoundingClientRect().left
         if (loopWidth <= 0) return
 
-        element.scrollLeft += elapsed * 0.026
-        if (element.scrollLeft >= loopWidth) element.scrollLeft -= loopWidth
-      })
+        if (currentIndex >= originalCount) {
+          element.scrollLeft -= loopWidth
+          return
+        }
 
-      animationFrame = window.requestAnimationFrame(animateTracks)
+        const nextIndex = currentIndex + 1
+        const nextCard = cards[nextIndex]
+        if (!nextCard) return
+        const nextLeft = element.scrollLeft + nextCard.getBoundingClientRect().left - trackLeft
+        element.scrollTo({ left: nextLeft, behavior: 'smooth' })
+
+        if (nextIndex >= originalCount) {
+          const resetTimer = window.setTimeout(() => {
+            resetTimers.delete(resetTimer)
+            if (!element.isConnected || element.scrollLeft < loopWidth - 2) return
+            element.scrollLeft -= loopWidth
+          }, 650)
+          resetTimers.add(resetTimer)
+        }
+      })
     }
-    animationFrame = window.requestAnimationFrame(animateTracks)
+
+    const timer = window.setInterval(advanceTracks, 5000)
 
     return () => {
-      window.cancelAnimationFrame(animationFrame)
+      window.clearInterval(timer)
+      resetTimers.forEach((resetTimer) => window.clearTimeout(resetTimer))
       observer?.disconnect()
     }
   }, [activeTab, expandedHomeCategory, homeCategories, documentVisible])
