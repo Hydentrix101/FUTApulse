@@ -14,9 +14,11 @@ import { API_BASE_URL, SOCKET_BASE_URL } from './config/api'
 import { isPublicRecapVisible } from './utils/eventVisibility'
 import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from './utils/campusTime'
 import { getFacultyLogoPath } from './utils/faculties'
+import { createIcsCalendarContent, createIcsFileName } from './utils/calendar'
 import { io } from 'socket.io-client'
 
 const EventCard = lazy(() => import('./components/EventCard'))
+const EventChat = lazy(() => import('./components/EventChat'))
 const EventEditor = lazy(() => import('./components/EventEditor'))
 const ProfileSetupModal = lazy(() => import('./components/ProfileSetupModal'))
 const ProfilePhotoCropper = lazy(() => import('./components/ProfilePhotoCropper'))
@@ -70,6 +72,15 @@ function readStoredValue(key, fallback = '') {
   } catch {
     return fallback
   }
+}
+
+function getSavedEventChatSeenCounts(key) {
+  const stored = readStored(key, {})
+  return stored && typeof stored === 'object' && !Array.isArray(stored)
+    ? Object.fromEntries(Object.entries(stored)
+      .filter(([, count]) => Number.isInteger(count) && count >= 0)
+      .slice(-500))
+    : {}
 }
 
 function readHandledNotificationIds() {
@@ -219,7 +230,64 @@ function storeEventCache(events) {
   return safeSetStored('futapulse-events', `[${compactEvents.join(',')}]`)
 }
 
-async function compressEventBanner(file) {
+async function uploadCompressedImage(blob, type, token, eventId = '') {
+  if (!token) throw new Error('Sign in before uploading event media.')
+  const signatureResponse = await fetch(`${API_BASE_URL}/api/media/signature`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ type, ...(eventId ? { eventId } : {}) }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  const signature = await signatureResponse.json().catch(() => ({}))
+  if (!signatureResponse.ok) throw new Error(signature.error || 'Unable to prepare a secure image upload.')
+  const formData = new FormData()
+  formData.append('file', blob, 'futapulse-image.webp')
+  Object.entries(signature.params || {}).forEach(([key, value]) => formData.append(key, String(value)))
+  formData.append('api_key', signature.apiKey)
+  formData.append('signature', signature.signature)
+  const uploadResponse = await fetch(signature.uploadUrl, {
+    method: 'POST',
+    body: formData,
+    signal: AbortSignal.timeout(120_000),
+  })
+  const result = await uploadResponse.json().catch(() => ({}))
+  if (!uploadResponse.ok || typeof result.secure_url !== 'string') {
+    throw new Error(result.error?.message || 'Image storage could not save this photo. Try again.')
+  }
+  return result
+}
+
+async function compressImageFile(file, maxDimension = 1600, maxBytes = 900 * 1024) {
+  const sourceUrl = URL.createObjectURL(file)
+  try {
+    const image = new window.Image()
+    await new Promise((resolve, reject) => {
+      image.onload = resolve
+      image.onerror = () => reject(new Error('Unable to open that photo.'))
+      image.src = sourceUrl
+    })
+    const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth, image.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('Your phone could not prepare this photo.')
+    context.drawImage(image, 0, 0, canvas.width, canvas.height)
+    for (const quality of [0.82, 0.72, 0.62, 0.52]) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality))
+      if (!blob) throw new Error('Unable to compress this photo.')
+      if (blob.size <= maxBytes) return blob
+    }
+    throw new Error('This photo is still too large after compression. Choose a smaller image.')
+  } finally {
+    URL.revokeObjectURL(sourceUrl)
+  }
+}
+
+async function compressEventBanner(file, token) {
   const sourceUrl = URL.createObjectURL(file)
   try {
     const image = new window.Image()
@@ -235,16 +303,17 @@ async function compressEventBanner(file) {
     const context = canvas.getContext('2d')
     if (!context) throw new Error('Your phone could not prepare this banner. Try another image.')
     context.drawImage(image, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.78))
-    if (!blob) throw new Error('Unable to prepare this banner. Try another image.')
-    if (blob.size > 400 * 1024) throw new Error('This banner is still too large after compression. Choose a smaller image.')
-    const dataUrl = await new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(reader.result)
-      reader.onerror = () => reject(new Error('Unable to read the compressed banner.'))
-      reader.readAsDataURL(blob)
-    })
-    return String(dataUrl)
+    let blob = null
+    for (const quality of [0.78, 0.7, 0.62, 0.54]) {
+      blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality))
+      if (!blob) throw new Error('Unable to prepare this banner. Try another image.')
+      if (blob.size <= 400 * 1024) break
+    }
+    if (!blob || blob.size > 400 * 1024) {
+      throw new Error('This banner is still too large after compression. Choose a smaller image.')
+    }
+    const uploaded = await uploadCompressedImage(blob, 'event-banner', token)
+    return uploaded.secure_url
   } finally {
     URL.revokeObjectURL(sourceUrl)
   }
@@ -553,6 +622,18 @@ function FutaPulseApp() {
   })
   const [reminderIds, setReminderIds] = useState([])
   const [goingIds, setGoingIds] = useState([])
+  const eventChatSeenStorageKey = `futapulse-event-chat-seen:${user?.id || 'guest'}`
+  const [eventChatSeenState, setEventChatSeenState] = useState(() => ({
+    storageKey: eventChatSeenStorageKey,
+    counts: getSavedEventChatSeenCounts(eventChatSeenStorageKey)
+  }))
+  const fallbackEventChatSeenCounts = useMemo(
+    () => getSavedEventChatSeenCounts(eventChatSeenStorageKey),
+    [eventChatSeenStorageKey],
+  )
+  const eventChatSeenCounts = eventChatSeenState.storageKey === eventChatSeenStorageKey
+    ? eventChatSeenState.counts
+    : fallbackEventChatSeenCounts
   const [reminderTimes, setReminderTimes] = useState(() => {
     const stored = readStored('futapulse-reminders', {})
     return stored && typeof stored === 'object' && !Array.isArray(stored)
@@ -575,11 +656,17 @@ function FutaPulseApp() {
   const [engagementRetryTick, setEngagementRetryTick] = useState(0)
   const [reminderTarget, setReminderTarget] = useState(null)
   const [detailEvent, setDetailEvent] = useState(null)
+  const [eventChatTarget, setEventChatTarget] = useState(null)
+  const activeEventChatIdRef = useRef('')
+  const eventChatSocketRef = useRef(null)
+  const eventChatWatchIdsRef = useRef([])
   const [customRegistrationTarget, setCustomRegistrationTarget] = useState(null)
   const [organizerRegistrationTarget, setOrganizerRegistrationTarget] = useState(null)
   const [organizerRegistrations, setOrganizerRegistrations] = useState([])
   const [organizerRegistrationsLoading, setOrganizerRegistrationsLoading] = useState(false)
   const [organizerRegistrationsError, setOrganizerRegistrationsError] = useState('')
+  const [organizerRegistrationsNextCursor, setOrganizerRegistrationsNextCursor] = useState('')
+  const [organizerRegistrationsHasMore, setOrganizerRegistrationsHasMore] = useState(false)
   const [reportTarget, setReportTarget] = useState(null)
   const [reportReason, setReportReason] = useState('inappropriate')
   const [reportDetails, setReportDetails] = useState('')
@@ -909,13 +996,36 @@ function FutaPulseApp() {
       reconnection: true,
       reconnectionAttempts: Infinity,
     })
+    eventChatSocketRef.current = socket
     const updateNotificationVisibility = () => {
       socket.emit('notification-visibility', !document.hidden)
+      socket.emit('event-chat:watch', { eventIds: eventChatWatchIdsRef.current })
     }
     socket.on('connect', updateNotificationVisibility)
     document.addEventListener('visibilitychange', updateNotificationVisibility)
     updateNotificationVisibility()
     socket.on('home-notification', receiveNotification)
+    socket.on('event-chat:summary', ({ eventId, summary } = {}) => {
+      if (!eventId || !summary) return
+      const eventKey = String(eventId)
+      const messageCount = Math.max(0, Number(summary.messageCount) || 0)
+      setEventChatSeenState((currentState) => {
+        const current = currentState.storageKey === eventChatSeenStorageKey
+          ? currentState.counts
+          : getSavedEventChatSeenCounts(eventChatSeenStorageKey)
+        const seenCount = Number(current[eventKey]) || 0
+        if (activeEventChatIdRef.current !== eventKey && messageCount >= seenCount) return currentState
+        const next = { ...current, [eventKey]: messageCount }
+        safeSetStored(eventChatSeenStorageKey, JSON.stringify(next))
+        return { storageKey: eventChatSeenStorageKey, counts: next }
+      })
+      const matchesEvent = (event) => String(getEventId(event || {})) === String(eventId)
+      setEvents((current) => current.map((event) => matchesEvent(event) ? { ...event, discussionSummary: summary } : event))
+      setDetailEvent((current) => current && matchesEvent(current) ? { ...current, discussionSummary: summary } : current)
+      setEventChatTarget((current) => current && matchesEvent(current.event)
+        ? { ...current, event: { ...current.event, discussionSummary: summary } }
+        : current)
+    })
     socket.on('session-revoked', () => {
       logout('This account was signed in on another device. Sign in again to continue.', false)
     })
@@ -939,9 +1049,20 @@ function FutaPulseApp() {
       document.removeEventListener('visibilitychange', updateNotificationVisibility)
       socket.removeAllListeners()
       socket.disconnect()
+      if (eventChatSocketRef.current === socket) eventChatSocketRef.current = null
       navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage)
     }
-  }, [logout, receiveNotification, session?.token, user?.id])
+  }, [eventChatSeenStorageKey, logout, receiveNotification, session?.token, user?.id])
+
+  useEffect(() => {
+    const eventIds = events
+      .filter((event) => event.isGoing === true || event.isReminded === true)
+      .map((event) => String(getEventId(event)))
+      .filter(Boolean)
+    eventChatWatchIdsRef.current = eventIds
+    const socket = eventChatSocketRef.current
+    if (socket?.connected) socket.emit('event-chat:watch', { eventIds })
+  }, [events])
 
   useEffect(() => () => {
     window.clearTimeout(notificationHighlightTimer.current)
@@ -1003,6 +1124,64 @@ function FutaPulseApp() {
     setActiveEventAlert(null)
     setDetailEvent(null)
   }, [stopAlarmRingtone, setActiveEventAlert, setDetailEvent])
+
+  const markEventChatSeen = useCallback((eventId, messageCount) => {
+    const normalizedEventId = String(eventId || '')
+    if (!normalizedEventId) return
+    const count = Math.max(0, Math.floor(Number(messageCount) || 0))
+    setEventChatSeenState((currentState) => {
+      const current = currentState.storageKey === eventChatSeenStorageKey
+        ? currentState.counts
+        : getSavedEventChatSeenCounts(eventChatSeenStorageKey)
+      const next = { ...current, [normalizedEventId]: count }
+      safeSetStored(eventChatSeenStorageKey, JSON.stringify(next))
+      return { storageKey: eventChatSeenStorageKey, counts: next }
+    })
+  }, [eventChatSeenStorageKey])
+
+  const getUnreadChatCount = useCallback((event) => {
+    const eventId = String(getEventId(event || {}) || '')
+    if (!eventId) return 0
+    const isInterested = goingIds.includes(eventId)
+      || reminderIds.includes(eventId)
+      || event?.isGoing === true
+      || event?.isReminded === true
+    if (!isInterested) return 0
+    const messageCount = Math.max(0, Number(event?.discussionSummary?.messageCount) || 0)
+    return Math.max(0, messageCount - (Number(eventChatSeenCounts[eventId]) || 0))
+  }, [eventChatSeenCounts, goingIds, reminderIds])
+
+  const openEventChat = useCallback((event, originRect) => {
+    const eventId = String(getEventId(event) || '')
+    activeEventChatIdRef.current = eventId
+    markEventChatSeen(eventId, event?.discussionSummary?.messageCount)
+    setEventChatTarget({
+      event,
+      originRect: originRect ? {
+        top: originRect.top,
+        right: originRect.right,
+        bottom: originRect.bottom,
+        left: originRect.left,
+        width: originRect.width,
+        height: originRect.height
+      } : null
+    })
+  }, [markEventChatSeen])
+
+  const closeEventChat = useCallback(() => {
+    activeEventChatIdRef.current = ''
+    setEventChatTarget(null)
+  }, [])
+
+  const updateEventChatSummary = useCallback((eventId, discussionSummary) => {
+    markEventChatSeen(eventId, discussionSummary?.messageCount)
+    const matchesEvent = (event) => String(getEventId(event || {})) === String(eventId)
+    setEvents((current) => current.map((event) => matchesEvent(event) ? { ...event, discussionSummary } : event))
+    setDetailEvent((current) => current && matchesEvent(current) ? { ...current, discussionSummary } : current)
+    setEventChatTarget((current) => current && matchesEvent(current.event)
+      ? { ...current, event: { ...current.event, discussionSummary } }
+      : current)
+  }, [markEventChatSeen, setDetailEvent, setEventChatTarget, setEvents])
 
   const rememberSearch = useCallback((value) => {
     const query = String(value || '').trim().replace(/\s+/g, ' ')
@@ -1814,7 +1993,7 @@ function FutaPulseApp() {
 
   const closeCustomRegistration = useCallback(() => setCustomRegistrationTarget(null), [])
 
-  const loadOrganizerRegistrations = useCallback(async (event) => {
+  const loadOrganizerRegistrations = useCallback(async (event, cursor = '') => {
     const rawEventId = getEventId(event)
     if (!rawEventId || !session?.token) {
       setOrganizerRegistrationsError('Sign in again to view attendee registrations.')
@@ -1824,15 +2003,24 @@ function FutaPulseApp() {
     setOrganizerRegistrationsLoading(true)
     setOrganizerRegistrationsError('')
     try {
-      const result = await apiRequest(`/api/events/${encodeURIComponent(String(rawEventId))}/registrations`, {
+      const query = new URLSearchParams({ limit: '50' })
+      if (cursor) query.set('cursor', cursor)
+      const result = await apiRequest(`/api/events/${encodeURIComponent(String(rawEventId))}/registrations?${query}`, {
         timeoutMs: 15000,
       }, session.token)
       if (requestVersion !== organizerRegistrationRequestVersion.current) return
       if (!Array.isArray(result.registrations)) throw new Error('The server returned an invalid registrations response.')
-      setOrganizerRegistrations(result.registrations)
-      setEvents((current) => current.map((item) => String(getEventId(item)) === String(rawEventId)
-        ? { ...item, registrationCount: result.registrations.length }
-        : item))
+      setOrganizerRegistrations((current) => cursor
+        ? [...current, ...result.registrations]
+        : result.registrations)
+      setOrganizerRegistrationsNextCursor(result.nextCursor || '')
+      setOrganizerRegistrationsHasMore(result.hasMore === true)
+      if (Array.isArray(result.registrationFields)) {
+        setOrganizerRegistrationTarget((current) => current && String(getEventId(current)) === String(rawEventId)
+          ? { ...current, registrationFields: result.registrationFields }
+          : current)
+      }
+      return result
     } catch (error) {
       if (requestVersion !== organizerRegistrationRequestVersion.current) return
       setOrganizerRegistrationsError(error.message || 'Unable to load registrations. Check your connection and try again.')
@@ -1845,6 +2033,8 @@ function FutaPulseApp() {
     setOrganizerRegistrationTarget(event)
     setOrganizerRegistrations([])
     setOrganizerRegistrationsError('')
+    setOrganizerRegistrationsNextCursor('')
+    setOrganizerRegistrationsHasMore(false)
     void loadOrganizerRegistrations(event)
   }, [loadOrganizerRegistrations])
 
@@ -1876,6 +2066,7 @@ function FutaPulseApp() {
       setDetailEvent((current) => current && String(getEventId(current)) === eventId
         ? { ...current, ...result.event, isGoing: true }
         : current)
+      setReminderTarget(eventId)
       if (notifications.reminders !== false) primeAlarmAudio()
       notify('Your registration and attendance were confirmed.', 'success')
       return { success: true }
@@ -1894,7 +2085,7 @@ function FutaPulseApp() {
       notify(error.message || 'Unable to submit your registration. Please try again.', 'error')
       throw error
     }
-  }, [customRegistrationTarget, notifications.reminders, notify, primeAlarmAudio, session, setDetailEvent])
+  }, [customRegistrationTarget, notifications.reminders, notify, primeAlarmAudio, session, setDetailEvent, setReminderTarget])
 
   const handleRsvp = useCallback(async (id, _position, eventData) => {
     if (id === undefined || id === null) return
@@ -1902,7 +2093,10 @@ function FutaPulseApp() {
     const targetEvent = eventData
       || events.find((event) => String(getEventId(event)) === eventId)
       || (detailEvent && String(getEventId(detailEvent)) === eventId ? detailEvent : null)
-    if (targetEvent?.requiresCustomRegistration === true) {
+    const requiresRegistration = typeof targetEvent?.requiresRegistration === 'boolean'
+      ? targetEvent.requiresRegistration
+      : targetEvent?.requiresCustomRegistration === true
+    if (requiresRegistration) {
       if (!session?.token) {
         notify('Sign in to register for this event.', 'error')
         return
@@ -1913,7 +2107,21 @@ function FutaPulseApp() {
           return
         }
         if (!customRegistrationTarget || String(getEventId(customRegistrationTarget)) !== eventId) {
-          setCustomRegistrationTarget(targetEvent)
+          const formRequestKey = `registration-form:${eventId}`
+          if (onlineEngagementsInFlight.current.has(formRequestKey)) return
+          onlineEngagementsInFlight.current.add(formRequestKey)
+          try {
+            const result = await apiRequest(
+              `/api/events/${encodeURIComponent(eventId)}/registration-form`,
+              {},
+              session.token,
+            )
+            setCustomRegistrationTarget({ ...targetEvent, ...result.event })
+          } catch (error) {
+            notify(error.message || 'Unable to load this registration form. Please try again.', 'error')
+          } finally {
+            onlineEngagementsInFlight.current.delete(formRequestKey)
+          }
         }
         return
       }
@@ -2064,6 +2272,10 @@ function FutaPulseApp() {
   }
 
   const handleAppBack = useCallback(() => {
+    if (eventChatTarget) {
+      closeEventChat()
+      return
+    }
     if (recapUploadTarget) {
       if (!recapUploading) {
         setRecapUploadTarget(null)
@@ -2157,6 +2369,7 @@ function FutaPulseApp() {
     avatarPhotoSource,
     autoNotificationPromptVisible,
     categoryPreferencesOpen,
+    closeEventChat,
     closeEventDetail,
     detailEvent,
     dismissAutoNotificationPrompt,
@@ -2164,6 +2377,7 @@ function FutaPulseApp() {
     eventDeleting,
     eventEndTarget,
     eventEnding,
+    eventChatTarget,
     eventEditor,
     facultyLogoOpen,
     guidelinesOpen,
@@ -2391,14 +2605,31 @@ function FutaPulseApp() {
       return
     }
     setRecapUploading(true)
-    const formData = new FormData()
-    files.forEach((file) => formData.append('photos', file))
     try {
+      const uploadedPhotos = await Promise.all(files.map(async (file) => {
+        const compressed = await compressImageFile(file, 1600, 900 * 1024)
+        const uploaded = await uploadCompressedImage(
+          compressed,
+          'event-recap',
+          session.token,
+          String(getEventId(recapUploadTarget)),
+        )
+        return {
+          secure_url: uploaded.secure_url,
+          public_id: uploaded.public_id,
+          width: uploaded.width,
+          height: uploaded.height,
+          format: uploaded.format,
+        }
+      }))
       const response = await fetch(`${API_BASE_URL}/api/events/${encodeURIComponent(String(getEventId(recapUploadTarget)))}/recap-photos`, {
         method: 'POST',
         credentials: 'include',
-        headers: { Authorization: `Bearer ${session.token}` },
-        body: formData,
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ photos: uploadedPhotos }),
         signal: AbortSignal.timeout(180_000),
       })
       const result = await response.json().catch(() => ({}))
@@ -2613,11 +2844,12 @@ function FutaPulseApp() {
     }
   }
 
-  const uploadProfilePhoto = async (picture) => {
-    if (!picture || !session?.token || !profile) return
+  const uploadProfilePhoto = async (blob) => {
+    if (!(blob instanceof Blob) || !session?.token || !profile) return
     setAvatarUploading(true)
     try {
-      const nextProfile = { ...profile, picture }
+      const uploaded = await uploadCompressedImage(blob, 'profile-photo', session.token)
+      const nextProfile = { ...profile, picture: uploaded.secure_url }
       const result = await apiRequest('/api/auth/profile', {
         method: 'PATCH',
         body: JSON.stringify({ profile: nextProfile }),
@@ -2984,6 +3216,38 @@ function FutaPulseApp() {
       : `Saved ${label} reminder. Background push is ready on this device.`, 'success')
   }
 
+  const downloadReminderCalendar = () => {
+    const eventId = String(reminderTarget || '')
+    const event = events.find((item) => String(getEventId(item)) === eventId)
+      || (String(getEventId(detailEvent || {})) === eventId ? detailEvent : null)
+    if (!event) {
+      notify('Unable to find this event for calendar export.', 'error')
+      return
+    }
+    try {
+      const endTime = typeof event.endTime === 'string' && /^\d{1,2}:\d{2}(:\d{2})?$/.test(event.endTime.trim()) && event.date
+        ? `${String(event.date).slice(0, 10)}T${event.endTime.trim().length === 5 ? `${event.endTime.trim()}:00` : event.endTime.trim()}`
+        : event.endTime
+      const content = createIcsCalendarContent({
+        ...event,
+        startTime: getStartTime(event),
+        endTime,
+        venue: event.venue || event.location || 'Venue to be announced',
+      })
+      const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/calendar;charset=utf-8' }))
+      const anchor = document.createElement('a')
+      anchor.href = blobUrl
+      anchor.download = createIcsFileName(event)
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0)
+      notify('Calendar file downloaded. Open it on your phone to add the event.', 'success')
+    } catch (error) {
+      notify(error.message || 'Unable to create the calendar file for this event.', 'error')
+    }
+  }
+
   const deleteOwnedEvent = async (event) => {
     const eventId = String(getEventId(event) || '')
     if (!eventId || !session?.token) return
@@ -3074,6 +3338,26 @@ function FutaPulseApp() {
     }
   }
 
+  const openEventEditor = async (event) => {
+    let editableEvent = event
+    const requiresRegistration = event?.requiresRegistration === true || event?.requiresCustomRegistration === true
+    if (requiresRegistration && !Array.isArray(event.registrationFields)) {
+      try {
+        const result = await apiRequest(
+          `/api/events/${encodeURIComponent(String(getEventId(event)))}/registration-form`,
+          {},
+          session?.token,
+        )
+        editableEvent = { ...event, registrationFields: result.event.registrationFields || [] }
+      } catch (error) {
+        notify(error.message || 'Unable to load the event registration setup.', 'error')
+        return
+      }
+    }
+    setEventDuplicateState({ code: '', matches: [] })
+    setEventEditor(editableEvent)
+  }
+
   const saveEvent = async (eventData, banner) => {
     if (!profile || !session?.token) {
       notify('Please sign in and complete your profile before creating events.', 'error')
@@ -3088,6 +3372,9 @@ function FutaPulseApp() {
       const validStart = Boolean(startAt && Number.isFinite(startAt.getTime()))
       const endAt = eventData.endDateTime ? parseCampusDateTime(eventData.endDateTime) : null
       const status = eventData.status || 'Draft'
+      const requiresRegistration = typeof eventData.requiresRegistration === 'boolean'
+        ? eventData.requiresRegistration
+        : eventData.requiresCustomRegistration === true
       if (status === 'Published') {
         if (!validStart) throw new Error('Choose a valid event start date and time before publishing.')
         if (eventData.endDateTime && (!endAt || !Number.isFinite(endAt.getTime()))) throw new Error('Choose a valid event end time.')
@@ -3108,8 +3395,20 @@ function FutaPulseApp() {
         venueLandmark: eventData.venueLandmark || '',
         meetingUrl: eventData.meetingUrl || '',
         infoUrl: eventData.infoUrl || '',
-        requiresCustomRegistration: eventData.requiresCustomRegistration === true,
-        registrationFields: Array.isArray(eventData.registrationFields) ? eventData.registrationFields : [],
+        requiresRegistration,
+        requiresCustomRegistration: requiresRegistration,
+        registrationFields: Array.isArray(eventData.registrationFields) ? eventData.registrationFields.map((field) => {
+          const question = field.question ?? field.label ?? ''
+          const answerType = field.answerType ?? (field.type === 'select' ? 'options' : field.type || 'text')
+          return {
+            ...field,
+            question,
+            answerType,
+            label: question,
+            type: answerType === 'options' ? 'select' : answerType,
+            options: Array.isArray(field.options) ? field.options : [],
+          }
+        }) : [],
         status,
         allowSimilar,
         ...(eventData.clientRequestId ? { clientRequestId: eventData.clientRequestId } : {}),
@@ -3392,7 +3691,7 @@ function FutaPulseApp() {
                         : listedEvents
                       return fullEvents.length ? <>{fullEvents.slice(0, visibleFullFeedCount).map((event, index) => <Fragment key={getEventId(event)}>
                         <div id={`home-full-event-${getEventId(event)}`} className={`home-full-event-anchor ${homeCategory !== 'all' ? 'is-below-sticky-filter' : ''} ${String(getEventId(event)) === highlightedNotificationEventId ? 'is-notification-highlighted' : ''}`}>
-                          <LazyEventCard isHot={event.isHot === true} readOnly={isGuestSharedView} event={{ ...event, startTime: getStartTime(event), isGoing: Boolean(event.isGoing ?? goingIds.includes(String(getEventId(event)))), isReminded: reminderIds.includes(String(getEventId(event))) }} viewerProfile={profile} onView={recordEventView} onComing={(id, position, eventData) => handleRsvp(id, position, eventData)} onRemind={(id) => setReminderTarget(String(id))} onReport={() => { setReportTarget(event); setReportReason('inappropriate'); setReportDetails('') }} />
+                          <LazyEventCard isHot={event.isHot === true} readOnly={isGuestSharedView} event={{ ...event, startTime: getStartTime(event), unreadChatCount: getUnreadChatCount(event), isGoing: Boolean(event.isGoing ?? goingIds.includes(String(getEventId(event)))), isReminded: reminderIds.includes(String(getEventId(event))) }} viewerProfile={profile} onView={recordEventView} onComing={(id, position, eventData) => handleRsvp(id, position, eventData)} onRemind={(id) => setReminderTarget(String(id))} onReport={() => { setReportTarget(event); setReportReason('inappropriate'); setReportDetails('') }} onOpenChat={openEventChat} />
                         </div>
                         {(fullEvents.length === 1 || (index + 1) % 3 === 0) && <AdSlot placement="category-full-feed" onHouseAction={() => notify('Sponsored links will be available when ad partners are configured.', 'info')} />}
                       </Fragment>)}{(visibleFullFeedCount < fullEvents.length || eventFeedHasMore) && <button type="button" className="feed-load-more" disabled={eventFeedPageLoading} onClick={() => {
@@ -3525,8 +3824,9 @@ function FutaPulseApp() {
                         {anticipatedEvents.slice(0, visibleAnticipatingCount).map((event) => (
                           <LazyEventCard
                             key={getEventId(event)}
-                            event={{ ...event, startTime: getStartTime(event), isGoing: true, isReminded: false }}
+                            event={{ ...event, startTime: getStartTime(event), unreadChatCount: getUnreadChatCount(event), isGoing: true, isReminded: false }}
                             viewerProfile={profile}
+                            onOpenChat={openEventChat}
                             onView={recordEventView}
                             onComing={(id, position, eventData) => handleRsvp(id, position, eventData)}
                             onRemind={(id) => setReminderTarget(String(id))}
@@ -3551,8 +3851,9 @@ function FutaPulseApp() {
                         {remindedEvents.slice(0, visibleReminderCount).map((event) => (
                           <LazyEventCard
                             key={getEventId(event)}
-                            event={{ ...event, startTime: getStartTime(event), isGoing: Boolean(event.isGoing ?? goingIds.includes(String(getEventId(event)))), isReminded: true }}
+                            event={{ ...event, startTime: getStartTime(event), unreadChatCount: getUnreadChatCount(event), isGoing: Boolean(event.isGoing ?? goingIds.includes(String(getEventId(event)))), isReminded: true }}
                             viewerProfile={profile}
+                            onOpenChat={openEventChat}
                             onView={recordEventView}
                             onComing={(id, position, eventData) => handleRsvp(id, position, eventData)}
                             onRemind={(id) => setReminderTarget(String(id))}
@@ -3692,25 +3993,25 @@ function FutaPulseApp() {
                             <p className="profile-recap-unavailable" role="status">Look-back photo uploads are temporarily unavailable. {recapUploadMissingVariables.length ? `Check these Render variables: ${recapUploadMissingVariables.join(', ')}.` : 'Check the Cloudinary configuration in Render and redeploy the server.'}</p>
                           )}
                           {ownerEvent && <div className={`profile-event-actions ${canUploadRecap && recapWindowOpen ? 'profile-ended-actions' : ''}`}>
-                            {organizerTab === 'events' && event.requiresCustomRegistration === true && (
+                            {organizerTab === 'events' && (typeof event.requiresRegistration === 'boolean' ? event.requiresRegistration : event.requiresCustomRegistration === true) && (
                               <button
                                 type="button"
                                 className="btn-item-edit profile-registration-view"
                                 onClick={() => openOrganizerRegistrations(event)}
                               >
-                                View Registrations ({Number(event.registrationCount) || 0})
+                                View Registrations
                               </button>
                             )}
                             {isDraft && <>
-                              <button type="button" className="btn-item-edit" onClick={() => { setEventDuplicateState({ code: '', matches: [] }); setEventEditor(event) }}>Edit</button>
+                              <button type="button" className="btn-item-edit" onClick={() => { void openEventEditor(event) }}>Edit</button>
                               <button type="button" className="btn-item-delete" onClick={() => setEventDeleteTarget(event)} aria-label={`Delete draft ${event.title}`}><Trash2 size={17} /><span>Delete</span></button>
                             </>}
                             {organizerTab === 'events' && isActiveEvent && isUpcoming && <>
                               <button type="button" className="btn-item-edit" onClick={() => { setOrganizerBroadcastTarget(event); setOrganizerBroadcastText('') }}>Broadcast</button>
-                              <button type="button" className="btn-item-edit" onClick={() => { setEventDuplicateState({ code: '', matches: [] }); setEventEditor(event) }}>Edit</button>
+                              <button type="button" className="btn-item-edit" onClick={() => { void openEventEditor(event) }}>Edit</button>
                               <button type="button" className="btn-item-delete" onClick={() => setEventDeleteTarget(event)} aria-label={`Cancel event ${event.title}`}><Trash2 size={17} /><span>Cancel</span></button>
                             </>}
-                            {organizerTab === 'events' && isActiveEvent && !isEnded && (
+                            {organizerTab === 'events' && isActiveEvent && isLive && (
                               <button type="button" className="btn-item-edit profile-event-end" onClick={() => setEventEndTarget(event)} aria-label={`End event ${event.title} now`}>
                                 <Clock3 size={16} /><span>End event now</span>
                               </button>
@@ -3897,6 +4198,9 @@ function FutaPulseApp() {
                 <button key={minutes} type="button" className="option-btn" onClick={() => saveReminderTime(minutes, label)}>{text}</button>
               ))}
             </div>
+            <button type="button" className="reminder-calendar-export" onClick={downloadReminderCalendar}>
+              Save to Phone Calendar (.ics)
+            </button>
             {reminderIds.includes(String(reminderTarget)) && <button type="button" className="remove-reminder-btn" onClick={() => { void handleReminder(reminderTarget, false); setReminderTarget(null) }}>Remove reminder</button>}
             <button type="button" className="modal-close-btn" onClick={() => setReminderTarget(null)}>Cancel</button>
           </section>
@@ -3914,9 +4218,10 @@ function FutaPulseApp() {
               </div>
             )}
             <LazyEventCard
-              event={{ ...detailEvent, startTime: getStartTime(detailEvent), isGoing: Boolean(detailEvent.isGoing ?? goingIds.includes(String(getEventId(detailEvent)))), isReminded: reminderIds.includes(String(getEventId(detailEvent))) }}
+              event={{ ...detailEvent, startTime: getStartTime(detailEvent), unreadChatCount: getUnreadChatCount(detailEvent), isGoing: Boolean(detailEvent.isGoing ?? goingIds.includes(String(getEventId(detailEvent)))), isReminded: Boolean(detailEvent.isReminded || reminderIds.includes(String(getEventId(detailEvent)))) }}
               viewerProfile={profile}
               readOnly={isGuestSharedView}
+              onOpenChat={openEventChat}
               onView={recordEventView}
               onComing={(id, position, eventData) => handleRsvp(id, position, eventData)}
               onRemind={(id) => setReminderTarget(String(id))}
@@ -3926,9 +4231,24 @@ function FutaPulseApp() {
         </div>
       )}
 
+      {eventChatTarget && (
+        <Suspense fallback={<div className="event-chat-loading" role="status">Opening event discussion…</div>}>
+          <EventChat
+            event={eventChatTarget.event}
+            sessionToken={session?.token}
+            currentUserId={user?.id}
+            profile={profile}
+            originRect={eventChatTarget.originRect}
+            onClose={closeEventChat}
+            onSummaryChange={updateEventChatSummary}
+          />
+        </Suspense>
+      )}
+
       {customRegistrationTarget && (
         <CustomRegistrationModal
           event={customRegistrationTarget}
+          profile={profile}
           onClose={closeCustomRegistration}
           onSubmit={handleCustomRegistration}
         />
@@ -3940,6 +4260,10 @@ function FutaPulseApp() {
           registrations={organizerRegistrations}
           loading={organizerRegistrationsLoading}
           error={organizerRegistrationsError}
+          hasMore={organizerRegistrationsHasMore}
+          loadingMore={organizerRegistrationsLoading && organizerRegistrations.length > 0}
+          onLoadMore={(cursor) => loadOrganizerRegistrations(organizerRegistrationTarget, cursor)}
+          nextCursor={organizerRegistrationsNextCursor}
           onRetry={() => { void loadOrganizerRegistrations(organizerRegistrationTarget) }}
           onClose={closeOrganizerRegistrations}
         />
@@ -4219,7 +4543,7 @@ function FutaPulseApp() {
       {eventEditor && (
         <Suspense fallback={<div className="sheet-backdrop" aria-hidden="true" />}><EventEditor
           categories={CATEGORY_DATA}
-          compressBanner={compressEventBanner}
+          compressBanner={(file) => compressEventBanner(file, session?.token)}
           event={eventEditor}
           saving={eventSaving}
           bannerInput={eventBannerInput}

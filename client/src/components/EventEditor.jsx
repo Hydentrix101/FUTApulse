@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CalendarDays, ChevronLeft, Clock3, Sparkles } from 'lucide-react'
+import { CalendarDays, ChevronLeft, ChevronRight, ClipboardList, Clock3, Sparkles } from 'lucide-react'
 import { formatCampusDateTime, getCampusDateTimeParts, parseCampusDateTime } from '../utils/campusTime'
 
 const MAX_LOCAL_DRAFT_CHARACTERS = 3_500_000
@@ -30,16 +30,32 @@ function createClientRequestId() {
 }
 
 function createEmptyEvent() {
-  return { id: '', title: '', category: '', activity: '', date: '', startClock: '', endDateTime: '', endClock: '', endTimeEnabled: false, venue: '', venueLandmark: '', meetingUrl: '', infoUrl: '', audience: [], audienceLabel: '', status: 'Draft', banner: '', bannerImages: [], requiresCustomRegistration: false, registrationFields: [], turnoutCount: 0, turnoutBreakdown: [] }
+  return { id: '', title: '', category: '', activity: '', date: '', startClock: '', endDateTime: '', endClock: '', endTimeEnabled: false, venue: '', venueLandmark: '', meetingUrl: '', infoUrl: '', audience: [], audienceLabel: '', status: 'Draft', banner: '', bannerImages: [], requiresRegistration: false, requiresCustomRegistration: false, registrationFields: [], turnoutCount: 0, turnoutBreakdown: [] }
 }
 
 function createRegistrationField(index) {
   return {
     id: globalThis.crypto?.randomUUID?.() || `registration-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    label: `Question ${index + 1}`,
-    type: 'text',
+    question: `Question ${index + 1}`,
+    answerType: 'text',
     options: [],
     required: true,
+  }
+}
+
+function normalizeRegistrationForm(event) {
+  const requiresRegistration = event.requiresRegistration ?? (event.requiresCustomRegistration === true)
+  return {
+    ...event,
+    requiresRegistration,
+    requiresCustomRegistration: requiresRegistration,
+    registrationFields: (Array.isArray(event.registrationFields) ? event.registrationFields : []).map((field) => ({
+      ...field,
+      question: field.question ?? field.label ?? '',
+      answerType: field.answerType ?? (field.type === 'select' ? 'options' : field.type || 'text'),
+      options: Array.isArray(field.options) ? field.options : [],
+      required: field.required !== false,
+    })),
   }
 }
 
@@ -49,7 +65,7 @@ function parseRegistrationOptions(value) {
 
 function getRegistrationConfigurationError(form, optionsTextById = {}) {
   const fields = Array.isArray(form.registrationFields) ? form.registrationFields : []
-  if (form.requiresCustomRegistration && !fields.length) {
+  if (form.requiresRegistration && !fields.length) {
     return 'Add at least one field to the custom registration form.'
   }
   const ids = new Set()
@@ -58,20 +74,20 @@ function getRegistrationConfigurationError(form, optionsTextById = {}) {
       return 'Each registration field needs a unique identifier.'
     }
     ids.add(field.id)
-    if (typeof field.label !== 'string' || !field.label.trim()) return 'Enter a label for every registration field.'
-    if (field.label.trim().length > 120) return 'Question labels must be no longer than 120 characters.'
-    if (!['text', 'select', 'number'].includes(field.type)) return 'Choose a supported answer type for every question.'
-    const options = field.type === 'select'
+    if (typeof field.question !== 'string' || !field.question.trim()) return 'Enter a prompt for every registration question.'
+    if (field.question.trim().length > 120) return 'Question prompts must be no longer than 120 characters.'
+    if (!['text', 'options', 'number'].includes(field.answerType)) return 'Choose a supported answer type for every question.'
+    const options = field.answerType === 'options'
       ? parseRegistrationOptions(optionsTextById[field.id] ?? (Array.isArray(field.options) ? field.options.join(', ') : ''))
       : []
-    if (field.type === 'select' && options.length < 2) {
-      return `Add at least two comma-separated options for "${field.label.trim()}".`
+    if (field.answerType === 'options' && options.length < 2) {
+      return `Add at least two comma-separated options for "${field.question.trim()}".`
     }
     if (options.length > 30 || options.some((option) => option.length > 120)) {
-      return `Use no more than 30 options of 120 characters each for "${field.label.trim()}".`
+      return `Use no more than 30 options of 120 characters each for "${field.question.trim()}".`
     }
     if (new Set(options.map((option) => option.toLowerCase())).size !== options.length) {
-      return `Options for "${field.label.trim()}" must be unique.`
+      return `Options for "${field.question.trim()}" must be unique.`
     }
   }
   return ''
@@ -278,11 +294,13 @@ function EventEditor({
 }) {
   const draftKey = `futapulse-event-editor-draft:${owner}:${event.id || 'new'}`
   const publishedAtOpen = ['Published', 'Live'].includes(event.status)
+  const [activeScreen, setActiveScreen] = useState('event')
+  const isRegistrationScreen = activeScreen === 'registration'
   const [form, setForm] = useState(() => {
     const savedDraft = publishedAtOpen ? null : readStored(draftKey, null)
     const start = toLocalDateAndTime(event.startTime || event.date || '')
     const end = toLocalDateAndTime(event.endTime || '')
-    const initial = {
+    const initial = normalizeRegistrationForm({
       ...createEmptyEvent(),
       ...event,
       clientRequestId: event.clientRequestId || savedDraft?.clientRequestId || (!event.id ? createClientRequestId() : ''),
@@ -295,16 +313,18 @@ function EventEditor({
       endDateTime: end.date,
       endClock: end.time,
       endTimeEnabled: Boolean(end.date || end.time),
-    }
+    })
     if (publishedAtOpen) return initial
     return savedDraft && typeof savedDraft === 'object'
-      ? {
+      ? normalizeRegistrationForm({
         ...initial,
         ...savedDraft,
+        requiresRegistration: savedDraft.requiresRegistration ?? savedDraft.requiresCustomRegistration ?? initial.requiresRegistration,
+        requiresCustomRegistration: savedDraft.requiresRegistration ?? savedDraft.requiresCustomRegistration ?? initial.requiresRegistration,
         id: event.id || '',
         revision: event.revision,
         clientRequestId: initial.clientRequestId,
-      }
+      })
       : initial
   })
   const [registrationOptionsText, setRegistrationOptionsText] = useState(() =>
@@ -312,6 +332,14 @@ function EventEditor({
       field.id,
       Array.isArray(field.options) ? field.options.join(', ') : '',
     ])))
+  const registrationLauncherRef = useRef(null)
+  const registrationScreenTitleRef = useRef(null)
+  const wasRegistrationScreenRef = useRef(false)
+  useEffect(() => {
+    if (isRegistrationScreen) registrationScreenTitleRef.current?.focus()
+    else if (wasRegistrationScreenRef.current) registrationLauncherRef.current?.focus()
+    wasRegistrationScreenRef.current = isRegistrationScreen
+  }, [isRegistrationScreen])
   const [banner, setBanner] = useState(() => event.bannerImages?.[0] || event.banner || '')
   const formRef = useRef(form)
   const bannerRef = useRef(banner)
@@ -372,8 +400,83 @@ function EventEditor({
   }
   const setRegistrationEnabled = (enabled) => {
     if (enabled && !(formRef.current.registrationFields || []).length) addRegistrationField()
+    update('requiresRegistration', enabled)
     update('requiresCustomRegistration', enabled)
   }
+  const renderRegistrationFields = () => (
+    <div className="registration-builder-fields">
+      {(form.registrationFields || []).map((field, index) => (
+        <fieldset className="registration-builder-field" key={field.id}>
+          <legend>Question {index + 1}</legend>
+          <div className="registration-question-header">
+            <label htmlFor={`registration-question-${field.id}`}>Question prompt</label>
+            <input
+              id={`registration-question-${field.id}`}
+              type="text"
+              maxLength={120}
+              value={field.question || ''}
+              onChange={(eventChange) => updateRegistrationField(field.id, { question: eventChange.target.value })}
+              placeholder="e.g. Department"
+              required
+            />
+          </div>
+          <div className="registration-answer-config">
+            <label htmlFor={`registration-type-${field.id}`}>Answer style</label>
+            <select
+              id={`registration-type-${field.id}`}
+              value={field.answerType}
+              onChange={(eventChange) => {
+                const answerType = eventChange.target.value
+                updateRegistrationField(field.id, { answerType, options: answerType === 'options' ? field.options || [] : [] })
+                if (answerType !== 'options') {
+                  setRegistrationOptionsText((current) => ({ ...current, [field.id]: '' }))
+                }
+              }}
+            >
+              <option value="text">Text</option>
+              <option value="number">Number</option>
+              <option value="options">Options (dropdown)</option>
+            </select>
+            {field.answerType === 'options' && (
+              <div className="registration-options-builder">
+                <label htmlFor={`registration-options-${field.id}`}>Selectable options</label>
+                <input
+                  id={`registration-options-${field.id}`}
+                  type="text"
+                  value={registrationOptionsText[field.id] ?? (Array.isArray(field.options) ? field.options.join(', ') : '')}
+                  onChange={(eventChange) => {
+                    const value = eventChange.target.value
+                    setRegistrationOptionsText((current) => ({ ...current, [field.id]: value }))
+                    updateRegistrationField(field.id, { options: parseRegistrationOptions(value) })
+                  }}
+                  maxLength={3650}
+                  placeholder="e.g. 100L, 200L, 300L"
+                  aria-describedby={`registration-options-hint-${field.id}`}
+                  required
+                />
+                <small id={`registration-options-hint-${field.id}`} className="registration-builder-hint">Separate choices with commas. Add at least two unique options.</small>
+              </div>
+            )}
+            <div className="registration-question-actions">
+              <label className="registration-builder-required" htmlFor={`registration-required-${field.id}`}>
+                <input
+                  id={`registration-required-${field.id}`}
+                  type="checkbox"
+                  checked={field.required !== false}
+                  onChange={(eventChange) => updateRegistrationField(field.id, { required: eventChange.target.checked })}
+                />
+                Required question
+              </label>
+              <button type="button" className="registration-builder-remove" onClick={() => removeRegistrationField(field.id)}>
+                Remove question
+              </button>
+            </div>
+          </div>
+        </fieldset>
+      ))}
+      <button type="button" className="registration-builder-add" onClick={addRegistrationField}>＋ Add question</button>
+    </div>
+  )
   const updateBannerImages = (images) => {
     const nextImages = images.slice(0, MAX_EVENT_BANNERS)
     const primaryBanner = nextImages[0] || ''
@@ -391,13 +494,30 @@ function EventEditor({
   const createSavePayload = (status, allowSimilar = false, sourceForm = form) => {
     const startDateTime = sourceForm.date && sourceForm.startClock ? `${sourceForm.date}T${sourceForm.startClock}` : ''
     const endDateTime = sourceForm.endDateTime && sourceForm.endClock ? `${sourceForm.endDateTime}T${sourceForm.endClock}` : ''
-    const registrationFields = (sourceForm.registrationFields || []).map((field) => ({
-      ...field,
-      options: field.type === 'select'
+    const registrationFields = (sourceForm.registrationFields || []).map((field) => {
+      const options = field.answerType === 'options'
         ? parseRegistrationOptions(registrationOptionsText[field.id] ?? (Array.isArray(field.options) ? field.options.join(', ') : ''))
-        : [],
-    }))
-    return { ...sourceForm, registrationFields, date: startDateTime, endDateTime, status, allowSimilar }
+        : []
+      return {
+        ...field,
+        question: field.question,
+        answerType: field.answerType,
+        label: field.question,
+        type: field.answerType === 'options' ? 'select' : field.answerType,
+        options,
+      }
+    })
+    const requiresRegistration = sourceForm.requiresRegistration === true
+    return {
+      ...sourceForm,
+      requiresRegistration,
+      requiresCustomRegistration: requiresRegistration,
+      registrationFields,
+      date: startDateTime,
+      endDateTime,
+      status,
+      allowSimilar,
+    }
   }
 
   useEffect(() => {
@@ -503,10 +623,50 @@ function EventEditor({
     <div className="event-studio-view">
       <section className="event-studio-shell" role="dialog" aria-modal="true" aria-labelledby="event-editor-title">
         <header className="event-studio-header">
-          <button type="button" className="event-studio-back" aria-label="Back" onClick={() => { void closeEditor() }}><ChevronLeft size={22} /> <span>Back</span></button>
-          <div><span className="eyebrow-label">{form.id ? 'EDITING EVENT' : 'NEW CAMPUS EVENT'}</span><h2 id="event-editor-title">Event Studio</h2></div>
+          <button
+            type="button"
+            className="event-studio-back"
+            aria-label={isRegistrationScreen ? 'Back to Event Studio' : 'Close Event Studio'}
+            onClick={() => {
+              if (isRegistrationScreen) setActiveScreen('event')
+              else void closeEditor()
+            }}
+          >
+            <ChevronLeft size={22} /> <span>{isRegistrationScreen ? 'Event Studio' : 'Back'}</span>
+          </button>
+          <div>
+            <span className="eyebrow-label">
+              {isRegistrationScreen ? 'ATTENDEE FORM' : form.id ? 'EDITING EVENT' : 'NEW CAMPUS EVENT'}
+            </span>
+            <h2 id="event-editor-title">{isRegistrationScreen ? 'Registration Form' : 'Event Studio'}</h2>
+          </div>
         </header>
         <form className="profile-form event-studio-form" onSubmit={submit} onBlur={saveDraftOnBlur}>
+          {isRegistrationScreen ? (
+            <div
+              className="event-studio-content registration-studio-content"
+              onKeyDown={(keyboardEvent) => {
+                if (keyboardEvent.key === 'Enter'
+                  && keyboardEvent.target instanceof HTMLInputElement
+                  && keyboardEvent.target.type === 'text') {
+                  keyboardEvent.preventDefault()
+                }
+              }}
+            >
+              <section className="registration-builder registration-builder-screen" aria-labelledby="registration-builder-title">
+                <div className="registration-builder-heading registration-builder-screen-heading">
+                  <div>
+                    <h3 id="registration-builder-title" ref={registrationScreenTitleRef} tabIndex={-1}>
+                      {form.title ? `${form.title} Registration Form` : 'Registration Form Builder'}
+                    </h3>
+                    <p>Design the questions attendees complete before their RSVP is confirmed. Your changes are included when you save or publish the event.</p>
+                  </div>
+                  <ClipboardList size={22} aria-hidden="true" />
+                </div>
+                {renderRegistrationFields()}
+              </section>
+            </div>
+          ) : (
           <div className="event-studio-content">
           <section className="event-studio-section">
             <div className="event-studio-section-heading"><span>01</span><div><h3>Event details</h3><p>Give students the essentials and a clear reason to attend.</p></div></div>
@@ -542,91 +702,34 @@ function EventEditor({
           </section>
           <section className="event-studio-section">
             <div className="event-studio-section-heading"><span>04</span><div><h3>Attendee registration</h3><p>Optionally collect custom details when students RSVP.</p></div></div>
-          <section className="registration-builder" aria-labelledby="registration-builder-title">
             <div className="registration-builder-heading">
               <div>
-                <h3 id="registration-builder-title">Custom attendee registration</h3>
-                <p>Collect details from attendees before confirming their RSVP.</p>
+                <h3>Custom event registration</h3>
+                <p>Give attendees a dedicated form to complete when they RSVP.</p>
               </div>
-              <label className="registration-builder-toggle" htmlFor="event-requires-registration">
-                <input
-                  id="event-requires-registration"
-                  type="checkbox"
-                  checked={form.requiresCustomRegistration === true}
-                  onChange={(eventChange) => setRegistrationEnabled(eventChange.target.checked)}
-                />
-                <span>Require form</span>
-              </label>
             </div>
-            {form.requiresCustomRegistration && (
-              <div className="registration-builder-fields">
-                {(form.registrationFields || []).map((field, index) => (
-                  <fieldset className="registration-builder-field" key={field.id}>
-                    <legend>Question {index + 1}</legend>
-                    <label htmlFor={`registration-label-${field.id}`}>Question label</label>
-                    <input
-                      id={`registration-label-${field.id}`}
-                      type="text"
-                      maxLength={120}
-                      value={field.label || ''}
-                      onChange={(eventChange) => updateRegistrationField(field.id, { label: eventChange.target.value })}
-                      placeholder="e.g. Department"
-                      required
-                    />
-                    <label htmlFor={`registration-type-${field.id}`}>Answer type</label>
-                    <select
-                      id={`registration-type-${field.id}`}
-                      value={field.type}
-                      onChange={(eventChange) => {
-                        const type = eventChange.target.value
-                        updateRegistrationField(field.id, { type, options: type === 'select' ? field.options || [] : [] })
-                        if (type !== 'select') {
-                          setRegistrationOptionsText((current) => ({ ...current, [field.id]: '' }))
-                        }
-                      }}
-                    >
-                      <option value="text">Short text</option>
-                      <option value="select">Dropdown select</option>
-                      <option value="number">Number</option>
-                    </select>
-                    {field.type === 'select' && (
-                      <>
-                        <label htmlFor={`registration-options-${field.id}`}>Dropdown options</label>
-                        <input
-                          id={`registration-options-${field.id}`}
-                          type="text"
-                          value={registrationOptionsText[field.id] ?? (Array.isArray(field.options) ? field.options.join(', ') : '')}
-                          onChange={(eventChange) => {
-                            const value = eventChange.target.value
-                            setRegistrationOptionsText((current) => ({ ...current, [field.id]: value }))
-                            updateRegistrationField(field.id, { options: parseRegistrationOptions(value) })
-                          }}
-                          maxLength={3650}
-                          placeholder="e.g. 100, 200, 300"
-                          aria-describedby={`registration-options-hint-${field.id}`}
-                          required
-                        />
-                        <small id={`registration-options-hint-${field.id}`} className="registration-builder-hint">Separate each option with a comma. Add at least two.</small>
-                      </>
-                    )}
-                    <label className="registration-builder-required" htmlFor={`registration-required-${field.id}`}>
-                      <input
-                        id={`registration-required-${field.id}`}
-                        type="checkbox"
-                        checked={field.required !== false}
-                        onChange={(eventChange) => updateRegistrationField(field.id, { required: eventChange.target.checked })}
-                      />
-                      Required question
-                    </label>
-                    <button type="button" className="registration-builder-remove" onClick={() => removeRegistrationField(field.id)}>
-                      Remove question
-                    </button>
-                  </fieldset>
-                ))}
-                <button type="button" className="registration-builder-add" onClick={addRegistrationField}>＋ Add question</button>
+            <label className="registration-builder-toggle" htmlFor="event-requires-registration">
+              <input
+                id="event-requires-registration"
+                type="checkbox"
+                checked={form.requiresRegistration === true}
+                onChange={(eventChange) => setRegistrationEnabled(eventChange.target.checked)}
+              />
+              <span>Require custom event registration?</span>
+            </label>
+            {form.requiresRegistration && (
+              <div className="registration-builder-launch">
+                <div>
+                  <strong>{(form.registrationFields || []).length} {(form.registrationFields || []).length === 1 ? 'question' : 'questions'}</strong>
+                  <span>Your form is saved with the event when you save or publish it.</span>
+                </div>
+                <button ref={registrationLauncherRef} type="button" className="registration-builder-open" onClick={() => setActiveScreen('registration')}>
+                  <ClipboardList size={17} aria-hidden="true" />
+                  <span>{(form.registrationFields || []).length ? 'Edit registration form' : 'Build registration form'}</span>
+                  <ChevronRight size={17} aria-hidden="true" />
+                </button>
               </div>
             )}
-          </section>
           </section>
           <section className="event-studio-section">
             <div className="event-studio-section-heading"><span>05</span><div><h3>Audience &amp; media</h3><p>Choose who can see this event and add optional banners.</p></div></div>
@@ -713,7 +816,21 @@ function EventEditor({
           )}
           {error && <p className="form-error" role="alert">{error}</p>}
           </div>
-          <div className={`event-form-actions ${publishedAtOpen ? 'is-published' : ''}`}>{!publishedAtOpen && <button type="button" className="event-draft-btn" disabled={saving || bannerProcessing} onClick={saveDraft}>Save draft</button>}<button className="setup-submit" type="submit" data-status="Published" disabled={saving || bannerProcessing}>{bannerProcessing ? 'Preparing banners…' : form.id ? 'Publish Changes' : 'Publish Event'} <span>→</span></button></div>
+          )}
+          {isRegistrationScreen ? (
+            <div className="event-form-actions registration-studio-actions">
+              <button type="button" className="setup-submit" onClick={() => setActiveScreen('event')}>
+                Done — back to Event Studio <ChevronRight size={17} aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
+            <div className={`event-form-actions ${publishedAtOpen ? 'is-published' : ''}`}>
+              {!publishedAtOpen && <button type="button" className="event-draft-btn" disabled={saving || bannerProcessing} onClick={saveDraft}>Save draft</button>}
+              <button className="setup-submit" type="submit" data-status="Published" disabled={saving || bannerProcessing}>
+                {bannerProcessing ? 'Preparing banners…' : form.id ? 'Publish Changes' : 'Publish Event'} <span>→</span>
+              </button>
+            </div>
+          )}
         </form>
       </section>
     </div>

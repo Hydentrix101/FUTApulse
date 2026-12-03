@@ -74,7 +74,10 @@ function ProfilePhotoCropper({ source, saving, onCancel, onSave }) {
         outputWidth,
         outputHeight,
       )
-      await onSave(canvas.toDataURL('image/jpeg', 0.88))
+      const photo = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))
+      if (!photo) throw new Error('Unable to prepare this photo for upload.')
+      if (photo.size > 400 * 1024) throw new Error('This photo is still too large after compression. Choose a smaller image.')
+      await onSave(photo)
     } catch (cropError) {
       setError(cropError.message || 'Unable to save this photo.')
     }

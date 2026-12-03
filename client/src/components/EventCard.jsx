@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, Share2, TriangleAlert, X } from 'lucide-react'
+import { Bell, Building2, CircleHelp, Clock3, ExternalLink, Flame, MapPin, MessageCircle, Share2, TriangleAlert, X } from 'lucide-react'
 import CountdownPill from './CountdownPill'
 import { isPublicRecapVisible } from '../utils/eventVisibility'
 import { formatCampusDateTime, getEffectiveEventEndTime, parseCampusDateTime } from '../utils/campusTime'
@@ -98,12 +98,18 @@ function FacultyBadge({ faculty, count }) {
   )
 }
 
-function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile, isHot = false, readOnly = false }) {
+function EventCard({ event, onComing, onRemind, onReport, onView, onOpenChat, viewerProfile, isHot = false, readOnly = false }) {
   const cardRef = useRef(null)
+  const lastChatTapRef = useRef(0)
+  const lastChatLaunchRef = useRef(0)
+  const chatTouchStartRef = useRef(null)
+  const bannerViewerTriggerRef = useRef(null)
+  const bannerViewerCloseRef = useRef(null)
   const hasTrackedViewRef = useRef(false)
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false)
   const [isTurnoutOpen, setIsTurnoutOpen] = useState(false)
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false)
+  const [isBannerViewerOpen, setIsBannerViewerOpen] = useState(false)
   const [shareFeedback, setShareFeedback] = useState('')
   const [currentTime, setCurrentTime] = useState(() => Date.now())
   const [isVisible, setIsVisible] = useState(false)
@@ -111,9 +117,12 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
   const [recapPhotoIndex, setRecapPhotoIndex] = useState(0)
   const [showReminderNudge, setShowReminderNudge] = useState(false)
   const reminderNudgeTimer = useRef(null)
+  const requiresRegistration = typeof event.requiresRegistration === 'boolean'
+    ? event.requiresRegistration
+    : event.requiresCustomRegistration === true
   const isReminded = Boolean(event.isReminded || event.reminded)
   const isComing = Boolean(event.isGoing ?? event.hasHyped)
-  const isCustomRegistered = event.requiresCustomRegistration === true
+  const isCustomRegistered = requiresRegistration
     && Boolean(event.isRegistered ?? isComing)
   const [unavailableBannerSource, setUnavailableBannerSource] = useState('')
   const [organizerFallback, setOrganizerFallback] = useState({ source: '', stage: 0 })
@@ -148,6 +157,9 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
     || ''
   const isBannerUnavailable = !bannerSource || unavailableBannerSource === bannerSource
   const description = event.activity || event.description || 'Event details will be announced soon.'
+  const chatSummary = event.discussionSummary || { messageCount: 0, preview: '', isPinned: false }
+  const chatPreview = String(chatSummary.preview || '').trim()
+  const unreadChatCount = Math.max(0, Number(event.unreadChatCount) || 0)
   const venue = event.venue || 'Venue to be announced'
   const landmark = event.venueLandmark || 'Check with the student organizers for venue directions.'
   const meetingUrl = category === 'seminars' ? safeHttpUrl(event.meetingUrl) : ''
@@ -185,6 +197,44 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
     : Number.isFinite(startDate?.getTime()) && currentTime >= startDate.getTime()
       ? 'there'
       : 'going'
+
+  const openChatFromCard = (interactionEvent) => {
+    if (!onOpenChat || isCancelled) return
+    const now = Date.now()
+    if (now - lastChatLaunchRef.current < 600) return
+    lastChatLaunchRef.current = now
+    interactionEvent?.preventDefault?.()
+    interactionEvent?.stopPropagation?.()
+    onOpenChat(event, cardRef.current?.getBoundingClientRect() || null)
+  }
+
+  const canOpenChatFromGesture = (interactionEvent) => {
+    const target = interactionEvent.target
+    return onOpenChat
+      && !isCancelled
+      && typeof target?.closest === 'function'
+      && !target.closest('button, a, input, textarea, select, [role="button"], .event-card-media, .venue-landmark-panel, .turnout-panel')
+  }
+
+  const handleChatPointerDown = (pointerEvent) => {
+    if (pointerEvent.pointerType !== 'touch' || !canOpenChatFromGesture(pointerEvent)) return
+    chatTouchStartRef.current = { x: pointerEvent.clientX, y: pointerEvent.clientY }
+  }
+
+  const handleChatPointerUp = (pointerEvent) => {
+    if (pointerEvent.pointerType !== 'touch') return
+    const start = chatTouchStartRef.current
+    chatTouchStartRef.current = null
+    if (!start || !canOpenChatFromGesture(pointerEvent)
+      || Math.hypot(pointerEvent.clientX - start.x, pointerEvent.clientY - start.y) > 12) return
+    const now = Date.now()
+    if (now - lastChatTapRef.current <= 360) {
+      lastChatTapRef.current = 0
+      openChatFromCard(pointerEvent)
+    } else {
+      lastChatTapRef.current = now
+    }
+  }
 
   useEffect(() => {
     const updatePageVisibility = () => {
@@ -232,12 +282,35 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
 
   useEffect(() => {
     const rotatingImageCount = recapWindowOpen ? recapPhotos.length : bannerImages.length
-    if (rotatingImageCount < 2 || !isVisible || !isPageVisible) return undefined
+    if (rotatingImageCount < 2 || !isVisible || !isPageVisible || isBannerViewerOpen) return undefined
     const timer = window.setInterval(() => {
       setRecapPhotoIndex((index) => (index + 1) % rotatingImageCount)
     }, 5500)
     return () => window.clearInterval(timer)
-  }, [event.id, isPageVisible, isVisible, recapWindowOpen, bannerImages.length, recapPhotos.length])
+  }, [event.id, isBannerViewerOpen, isPageVisible, isVisible, recapWindowOpen, bannerImages.length, recapPhotos.length])
+
+  useEffect(() => {
+    if (!isBannerViewerOpen) return undefined
+    const previousBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    bannerViewerCloseRef.current?.focus()
+    const onViewerKeyDown = (keyEvent) => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault()
+        keyEvent.stopPropagation()
+        setIsBannerViewerOpen(false)
+      } else if (keyEvent.key === 'Tab') {
+        keyEvent.preventDefault()
+        bannerViewerCloseRef.current?.focus()
+      }
+    }
+    document.addEventListener('keydown', onViewerKeyDown, true)
+    return () => {
+      document.removeEventListener('keydown', onViewerKeyDown, true)
+      document.body.style.overflow = previousBodyOverflow
+      bannerViewerTriggerRef.current?.focus()
+    }
+  }, [isBannerViewerOpen])
 
   const shareEvent = async () => {
     setShareFeedback('')
@@ -312,7 +385,16 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
 
   return (
     <>
-    <article ref={cardRef} className={`event-card ${category}-platform ${isHotEvent ? 'is-hot-event' : ''} ${isCancelled ? 'is-cancelled-event' : ''} flex flex-col overflow-hidden p-4 text-slate-100`}>
+    <article
+      ref={cardRef}
+      className={`event-card ${category}-platform ${isHotEvent ? 'is-hot-event' : ''} ${isCancelled ? 'is-cancelled-event' : ''} flex flex-col overflow-hidden p-4 text-slate-100`}
+      onDoubleClick={(interactionEvent) => {
+        if (canOpenChatFromGesture(interactionEvent)) openChatFromCard(interactionEvent)
+      }}
+      onPointerDown={handleChatPointerDown}
+      onPointerUp={handleChatPointerUp}
+      onPointerCancel={() => { chatTouchStartRef.current = null }}
+    >
       <div className="absolute left-1/2 top-2 z-10 max-w-[80%] -translate-x-1/2 whitespace-normal break-words rounded-full border border-slate-600/80 bg-slate-950/90 px-2.5 py-1 text-center text-[9px] font-bold leading-tight tracking-wide text-slate-100">
         {getTargetLabel(event.audience, event.audienceLabel)}
       </div>
@@ -362,22 +444,43 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
             <span className="text-xs">{bannerSource ? 'Event image unavailable' : 'No event banner'}</span>
           </div>
         ) : (
-          <img
-            src={bannerSource}
-            alt={`${title} event`}
-            loading="lazy"
-            decoding="async"
-            className="h-full w-full object-contain"
-            onError={() => setUnavailableBannerSource(bannerSource)}
-          />
+          <button
+            type="button"
+            className="event-banner-view-trigger"
+            aria-label={`View ${title} banner full screen`}
+            onClick={(clickEvent) => {
+              clickEvent.preventDefault()
+              clickEvent.stopPropagation()
+              bannerViewerTriggerRef.current = clickEvent.currentTarget
+              setIsBannerViewerOpen(true)
+            }}
+          >
+            <img
+              src={bannerSource}
+              alt={`${title} event`}
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-contain"
+              onError={() => setUnavailableBannerSource(bannerSource)}
+            />
+            <span className="event-banner-view-hint">Tap to expand</span>
+          </button>
         )}
       </div>
+
+      {!isCancelled && (
+        <div className="event-chat-translucent-peek" aria-hidden="true">
+          <span className="event-chat-peek-label">{chatSummary.isPinned ? 'PINNED DISCUSSION' : 'EVENT DISCUSSION'}</span>
+          <p>{chatPreview || 'Ask a question or join the vibe…'}</p>
+          <span className="event-chat-peek-glow" />
+        </div>
+      )}
 
       <div className="text-center">
         <p className={`event-description text-sm font-bold leading-5 text-slate-200 ${isDescriptionExpanded ? '' : 'line-clamp-2'}`}>
           {description}
         </p>
-        {description.length > 100 && (
+        {(description.length > 100 || /\r?\n/.test(description)) && (
           <button
             type="button"
             className="mt-1 text-xs font-semibold text-blue-300 hover:text-blue-200"
@@ -472,12 +575,12 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
               }`}
               onClick={handleComing}
               aria-pressed={isComing}
-              aria-label={event.requiresCustomRegistration
+              aria-label={requiresRegistration
                 ? isCustomRegistered ? `You are registered for ${title}` : `Complete registration for ${title}`
                 : isComing ? `You are coming to ${title}; click to undo` : `Mark that you are coming to ${title}`}
             >
               <Flame size={17} aria-hidden="true" />
-              <span>{event.requiresCustomRegistration
+              <span>{requiresRegistration
                 ? isCustomRegistered ? 'Registered' : isComing ? 'Complete form' : 'Register'
                 : isComing ? 'Coming!' : 'Coming?'}</span>
             </button>
@@ -509,7 +612,59 @@ function EventCard({ event, onComing, onRemind, onReport, onView, viewerProfile,
       </footer>}
       {!isRecapArchive && showReminderNudge && <p id={`event-reminder-hint-${eventId}`} className="event-reminder-suggestion" role="status">Want a reminder? Tap Remind Me.</p>}
       {!isRecapArchive && shareFeedback && <p className="px-1 text-center text-xs text-cyan-200" role="status">{shareFeedback}</p>}
+      {!isCancelled && onOpenChat && (
+        <button
+          type="button"
+          className={`event-chat-entry${unreadChatCount ? ' has-unread' : ''}`}
+          onClick={openChatFromCard}
+          aria-label={`Open ${title} discussion, ${Number(chatSummary.messageCount) || 0} messages${unreadChatCount ? `, ${unreadChatCount} unread` : ''}`}
+        >
+          <MessageCircle size={16} aria-hidden="true" />
+          {unreadChatCount > 0 && <span className="event-chat-entry-unread-dot" aria-hidden="true" />}
+          <span className="event-chat-entry-cue">
+            {chatSummary.messageCount ? chatPreview || 'Open the event discussion' : 'Ask a question or join the vibe…'}
+          </span>
+          <span className="event-chat-entry-count">{Number(chatSummary.messageCount) || 0}</span>
+          {unreadChatCount > 0 && <span className="event-chat-entry-unread-count" aria-label={`${unreadChatCount} unread messages`}>{unreadChatCount > 99 ? '99+' : unreadChatCount}</span>}
+        </button>
+      )}
     </article>
+    {isBannerViewerOpen && (
+      <div
+        className="event-banner-viewer-backdrop"
+        role="presentation"
+        onClick={(clickEvent) => {
+          if (clickEvent.target === clickEvent.currentTarget) setIsBannerViewerOpen(false)
+        }}
+      >
+        <section
+          className="event-banner-viewer"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${title} event image`}
+        >
+          <button
+            ref={bannerViewerCloseRef}
+            type="button"
+            className="event-banner-viewer-close"
+            aria-label="Close full-screen event image"
+            onClick={() => setIsBannerViewerOpen(false)}
+          >
+            <X size={22} aria-hidden="true" />
+          </button>
+          <img
+            className="event-banner-viewer-image"
+            src={bannerSource}
+            alt={`${title} event banner full screen`}
+            onError={() => {
+              setUnavailableBannerSource(bannerSource)
+              setIsBannerViewerOpen(false)
+            }}
+          />
+          <p className="event-banner-viewer-caption">{title}</p>
+        </section>
+      </div>
+    )}
     </>
   )
 }

@@ -1,16 +1,11 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Download, LoaderCircle, RefreshCw, X } from 'lucide-react'
 import { formatCampusDateTime } from '../utils/campusTime'
-
-function csvCell(value) {
-  const text = String(value ?? '')
-  const safeText = /^[\t\r ]*[=+\-@]/.test(text) ? `'${text}` : text
-  return `"${safeText.replace(/"/g, '""')}"`
-}
+import { escapeCsvCell } from '../utils/csv'
 
 function downloadRegistrations(event, registrations) {
   const fields = Array.isArray(event.registrationFields) ? event.registrationFields : []
-  const headers = ['Attendee name', 'Username', 'Faculty', 'Level', 'Registered at', ...fields.map((field) => field.label)]
+  const headers = ['Attendee name', 'Username', 'Faculty', 'Level', 'Registered at', ...fields.map((field) => field.question ?? field.label)]
   const rows = registrations.map((registration) => {
     const answers = new Map((registration.answers || []).map((answer) => [answer.fieldId, answer.answer]))
     return [
@@ -22,7 +17,7 @@ function downloadRegistrations(event, registrations) {
       ...fields.map((field) => answers.get(field.id) ?? ''),
     ]
   })
-  const content = `\uFEFF${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')}`
+  const content = `\uFEFF${[headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n')}`
   const blobUrl = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }))
   const anchor = document.createElement('a')
   const safeTitle = String(event.title || 'event-registrations')
@@ -39,8 +34,45 @@ function downloadRegistrations(event, registrations) {
   window.setTimeout(() => URL.revokeObjectURL(blobUrl), 0)
 }
 
-function OrganizerRegistrationsModal({ event, registrations, loading, error, onRetry, onClose }) {
+function OrganizerRegistrationsModal({
+  event,
+  registrations,
+  loading,
+  loadingMore,
+  error,
+  hasMore,
+  nextCursor,
+  onLoadMore,
+  onRetry,
+  onClose,
+}) {
   const dialogRef = useRef(null)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const questionByFieldId = new Map(
+    (Array.isArray(event.registrationFields) ? event.registrationFields : [])
+      .map((field) => [field.id, field.question ?? field.label ?? 'Registration answer']),
+  )
+
+  const exportAllRegistrations = async () => {
+    setExporting(true)
+    setExportError('')
+    try {
+      let allRegistrations = [...registrations]
+      let cursor = nextCursor
+      while (cursor) {
+        const page = await onLoadMore(cursor)
+        if (!Array.isArray(page?.registrations)) throw new Error('Unable to load every registration for export.')
+        allRegistrations = [...allRegistrations, ...page.registrations]
+        cursor = page.nextCursor || ''
+      }
+      downloadRegistrations(event, allRegistrations)
+    } catch (exportError) {
+      setExportError(exportError.message || 'Unable to export all registrations.')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   useEffect(() => {
     const previousFocus = document.activeElement
@@ -99,12 +131,13 @@ function OrganizerRegistrationsModal({ event, registrations, loading, error, onR
           <button
             type="button"
             className="organizer-registrations-export"
-            disabled={loading || Boolean(error) || !registrations.length}
-            onClick={() => downloadRegistrations(event, registrations)}
+            disabled={loading || exporting || Boolean(error) || !registrations.length}
+            onClick={() => { void exportAllRegistrations() }}
           >
-            <Download size={16} aria-hidden="true" /> Download CSV
+            <Download size={16} aria-hidden="true" /> {exporting ? 'Preparing CSV…' : 'Download CSV'}
           </button>
         </div>
+        {exportError && <p className="organizer-registrations-error" role="alert">{exportError}</p>}
         {error ? (
           <div className="organizer-registrations-error" role="alert">
             <p>{error}</p>
@@ -138,7 +171,7 @@ function OrganizerRegistrationsModal({ event, registrations, loading, error, onR
                   <dl className="organizer-registration-answers">
                     {registration.answers.map((answer) => (
                       <div key={answer.fieldId}>
-                        <dt>{answer.label}</dt>
+                        <dt>{answer.label || questionByFieldId.get(answer.fieldId) || 'Registration answer'}</dt>
                         <dd>{String(answer.answer ?? '') || '—'}</dd>
                       </div>
                     ))}
@@ -149,6 +182,16 @@ function OrganizerRegistrationsModal({ event, registrations, loading, error, onR
           </div>
         ) : (
           <p className="organizer-registrations-empty">No attendees have registered for this event yet.</p>
+        )}
+        {hasMore && (
+          <button
+            type="button"
+            className="organizer-registrations-retry"
+            disabled={loadingMore || exporting}
+            onClick={() => { void onLoadMore(nextCursor) }}
+          >
+            {loadingMore ? 'Loading more…' : 'Load more registrations'}
+          </button>
         )}
       </section>
     </div>

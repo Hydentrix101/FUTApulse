@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const http = require("node:http");
+const { brotliDecompressSync } = require("node:zlib");
 
 const dataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "futapulse-test-"));
 const dataFile = path.join(dataDirectory, "futapulse.json");
@@ -57,6 +59,20 @@ async function createVerifiedAccount(baseUrl, email, username) {
   });
   assert.equal(verifyResponse.status, 201);
   return verifyResponse.json();
+}
+
+function getRawHttpResponse(url, headers) {
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, { headers }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => resolve({
+        headers: response.headers,
+        body: Buffer.concat(chunks)
+      }));
+    });
+    request.on("error", reject);
+  });
 }
 
 function createEvent(event) {
@@ -135,7 +151,9 @@ test("Phase 2 Mongo models define event lookup and per-account action uniqueness
 
   assert.ok(eventIndexes.some(([fields]) => fields.eventId === 1));
   assert.ok(eventIndexes.some(([fields]) => fields.status === 1 && fields.endsAt === 1));
+  assert.equal(models.EventRecord.schema.path("requiresRegistration").defaultValue, false);
   assert.equal(models.EventRecord.schema.path("requiresCustomRegistration").defaultValue, false);
+  assert.deepEqual(models.EventRecord.schema.path("registrationFields").schema.path("answerType").enumValues, ["text", "number", "options"]);
   assert.equal(models.EventRecord.schema.path("registrationFields").defaultValue.length, 0);
   assert.ok(registrationIndexes.some(([fields, options]) => fields.eventId === 1 && fields.userId === 1 && options.unique));
   assert.equal(models.EventRegistration.schema.path("eventId").options.ref, "FutapulseEvent");
@@ -149,6 +167,19 @@ test("Phase 2 Mongo models define event lookup and per-account action uniqueness
   assert.ok(notificationIndexes.some(([fields, options]) => fields.expiresAt === 1 && options.expireAfterSeconds === 0));
   assert.ok(rateLimitIndexes.some(([fields, options]) => fields.expiresAt === 1 && options.expireAfterSeconds === 0));
   assert.equal(models.NotificationJob.schema.path("deliveredDeviceKeys").defaultValue.length, 0);
+});
+
+test("event chat Mongo models enforce unique per-user reactions and event pin state", () => {
+  const messageIndexes = models.EventChatMessage.schema.indexes();
+  const reactionIndexes = models.EventChatReaction.schema.indexes();
+  const stateIndexes = models.EventChatState.schema.indexes();
+  assert.ok(messageIndexes.some(([fields, options]) => fields.messageId === 1 && options.unique));
+  assert.ok(messageIndexes.some(([fields]) => fields.eventId === 1 && fields.createdAt === -1));
+  assert.ok(messageIndexes.some(([fields, options]) => fields.clientMessageId === 1
+    && options.unique && options.partialFilterExpression?.clientMessageId?.$type === "string"));
+  assert.ok(reactionIndexes.some(([fields, options]) => fields.messageId === 1 && fields.userId === 1 && options.unique));
+  assert.deepEqual(models.EventChatReaction.schema.path("emoji").enumValues, ["👍", "👎", "😂", "😢"]);
+  assert.ok(stateIndexes.some(([fields, options]) => fields.eventId === 1 && options.unique));
 });
 
 test("notification eligibility requires a verified account, completed tour, and enabled event category", () => {
@@ -610,9 +641,10 @@ test("health exposes diagnostics while the readiness endpoint stays small and op
   assert.equal(legacyPreflight.status, 403);
   assert.equal(legacyPreflight.headers.get("access-control-allow-origin"), null);
   assert.equal(readinessResponse.status, 200);
-  assert.deepEqual(Object.keys(readiness).sort(), ["ok", "timestamp"]);
+  assert.deepEqual(Object.keys(readiness).sort(), ["ok"]);
   assert.equal(readiness.ok, true);
-  assert.equal(typeof readiness.timestamp, "number");
+  assert.equal(readinessResponse.headers.get("cache-control"), "no-store");
+  assert.ok(JSON.stringify(readiness).length < 50);
 
   const originalSecret = process.env.CRON_SECRET_KEY;
   process.env.CRON_SECRET_KEY = "test-readiness-secret";
@@ -627,7 +659,7 @@ test("health exposes diagnostics while the readiness endpoint stays small and op
       headers: { "x-cron-secret": process.env.CRON_SECRET_KEY }
     });
     assert.equal(authorized.status, 200);
-    assert.deepEqual(Object.keys(await authorized.json()).sort(), ["ok", "timestamp"]);
+    assert.deepEqual(Object.keys(await authorized.json()).sort(), ["ok"]);
   } finally {
     if (originalSecret === undefined) delete process.env.CRON_SECRET_KEY;
     else process.env.CRON_SECRET_KEY = originalSecret;
@@ -842,6 +874,7 @@ test("custom event registration validates event forms, records attendee answers,
   try {
     const organizer = await createVerifiedAccount(baseUrl, "registration-organizer@futa.edu.ng", "registration_organizer");
     const attendee = await createVerifiedAccount(baseUrl, "registration-attendee@futa.edu.ng", "registration_attendee");
+    const secondAttendee = await createVerifiedAccount(baseUrl, "registration-attendee-two@futa.edu.ng", "reg_attendee_two");
     const database = JSON.parse(fs.readFileSync(dataFile, "utf8"));
     const organizerRecord = database.users.find((item) => item.id === organizer.user.id);
     organizerRecord.profile = {
@@ -849,6 +882,14 @@ test("custom event registration validates event forms, records attendee answers,
       faculty: "SESE",
       department: "Computer Science",
       level: "400",
+      role: "explorer"
+    };
+    const secondAttendeeRecord = database.users.find((item) => item.id === secondAttendee.user.id);
+    secondAttendeeRecord.profile = {
+      name: "Second Registration Attendee",
+      faculty: "SEET",
+      department: "EEE",
+      level: "300",
       role: "explorer"
     };
     fs.writeFileSync(dataFile, JSON.stringify(database, null, 2));
@@ -859,6 +900,10 @@ test("custom event registration validates event forms, records attendee answers,
     const attendeeHeaders = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${attendee.token}`
+    };
+    const secondAttendeeHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${secondAttendee.token}`
     };
     assert.equal((await fetch(`${baseUrl}/api/events/registration-test/register`, { method: "POST" })).status, 401);
     assert.equal((await fetch(`${baseUrl}/api/events/registration-test/registrations`)).status, 401);
@@ -892,7 +937,70 @@ test("custom event registration validates event forms, records attendee answers,
     assert.equal(createResponse.status, 201);
     const createdEvent = (await createResponse.json()).event;
     assert.equal(createdEvent.requiresCustomRegistration, true);
-    assert.deepEqual(createdEvent.registrationFields, fields.map((field) => ({ ...field, options: field.options || [], required: field.required !== false })));
+    assert.deepEqual(createdEvent.registrationFields, fields.map((field) => ({
+      ...field,
+      question: field.label,
+      answerType: field.type === "select" ? "options" : field.type,
+      options: field.options || [],
+      required: field.required !== false
+    })));
+
+    const canonicalFields = [
+      { id: "fullName", question: "Full name", answerType: "text", required: true },
+      { id: "level", question: "Level", answerType: "options", options: ["100L", "200L", "300L"], required: true },
+      { id: "groupSize", question: "Group size", answerType: "number", required: false }
+    ];
+    const canonicalStartTime = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+    const canonicalCreateResponse = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: organizerHeaders,
+      body: JSON.stringify({
+        title: "Canonical registration integration",
+        category: "academic",
+        activity: "Canonical registration test",
+        date: canonicalStartTime,
+        startTime: canonicalStartTime,
+        endTime: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+        venue: "Registration Hall",
+        audience: ["all"],
+        status: "Published",
+        allowSimilar: true,
+        requiresRegistration: true,
+        registrationFields: canonicalFields
+      })
+    });
+    assert.equal(canonicalCreateResponse.status, 201);
+    const canonicalEvent = (await canonicalCreateResponse.json()).event;
+    assert.equal(canonicalEvent.requiresRegistration, true);
+    assert.equal(canonicalEvent.requiresCustomRegistration, true, "legacy registration flag remains available");
+    assert.deepEqual(canonicalEvent.registrationFields, canonicalFields.map((field) => ({
+      ...field,
+      label: field.question,
+      type: field.answerType === "options" ? "select" : field.answerType,
+      options: field.options || [],
+      required: field.required !== false
+    })));
+    const feedPage = await fetch(`${baseUrl}/api/events?limit=100`, { headers: attendeeHeaders });
+    const feedEvent = (await feedPage.json()).events.find((item) => item.id === canonicalEvent.id);
+    assert.ok(feedEvent);
+    assert.equal("registrationFields" in feedEvent, false);
+    const formResponse = await fetch(`${baseUrl}/api/events/${canonicalEvent.id}/registration-form`, {
+      headers: attendeeHeaders
+    });
+    assert.equal(formResponse.status, 200);
+    assert.deepEqual((await formResponse.json()).event.registrationFields, canonicalEvent.registrationFields);
+    const canonicalRegistrationResponse = await fetch(`${baseUrl}/api/events/${canonicalEvent.id}/register`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify({ answers: { fullName: "Ada Student", level: "200L", groupSize: 4 } })
+    });
+    assert.equal(canonicalRegistrationResponse.status, 201);
+    const canonicalRegistration = (await canonicalRegistrationResponse.json()).registration;
+    assert.deepEqual(canonicalRegistration.answers, [
+      { fieldId: "fullName", label: "Full name", answer: "Ada Student" },
+      { fieldId: "level", label: "Level", answer: "200L" },
+      { fieldId: "groupSize", label: "Group size", answer: 4 }
+    ]);
 
     const invalidUpdate = await fetch(`${baseUrl}/api/events/${createdEvent.id}`, {
       method: "PUT",
@@ -951,7 +1059,7 @@ test("custom event registration validates event forms, records attendee answers,
     assert.equal(beforeRegistrationEvent.registrationCount, undefined, "attendees must not receive the organizer-only registration count");
     const organizerEventFeed = await fetch(`${baseUrl}/api/events`, { headers: organizerHeaders });
     const organizerEvent = (await organizerEventFeed.json()).events.find((event) => event.id === createdEvent.id);
-    assert.equal(organizerEvent.registrationCount, 0);
+    assert.equal(organizerEvent.registrationCount, undefined, "feed cards must not include registration totals");
 
     const registrationUrl = `${baseUrl}/api/events/${createdEvent.id}/register`;
     const missingAnswer = await fetch(registrationUrl, {
@@ -1012,21 +1120,38 @@ test("custom event registration validates event forms, records attendee answers,
     });
     assert.equal(reRegistration.status, 201);
     assert.equal((await reRegistration.json()).event.rsvpCount, 1);
+    const secondRegistration = await fetch(registrationUrl, {
+      method: "POST",
+      headers: secondAttendeeHeaders,
+      body: JSON.stringify({ answers: { department: "EEE", level: "300", groupSize: 1 } })
+    });
+    assert.equal(secondRegistration.status, 201);
 
     const attendeeRead = await fetch(`${baseUrl}/api/events/${createdEvent.id}/registrations`, {
       headers: attendeeHeaders
     });
     assert.equal(attendeeRead.status, 403);
-    const organizerRead = await fetch(`${baseUrl}/api/events/${createdEvent.id}/registrations`, {
+    const organizerRead = await fetch(`${baseUrl}/api/events/${createdEvent.id}/registrations?limit=1`, {
       headers: { Authorization: `Bearer ${organizer.token}` }
     });
     assert.equal(organizerRead.status, 200);
     const organizerReadBody = await organizerRead.json();
     assert.equal(organizerReadBody.registrations.length, 1);
-    assert.equal(organizerReadBody.registrations[0].user.username, attendee.user.username);
+    assert.equal(organizerReadBody.hasMore, true);
+    assert.deepEqual(organizerReadBody.registrationFields, updatedEvent.registrationFields);
+    assert.equal(organizerReadBody.registrations[0].user.username, secondAttendee.user.username);
     assert.equal(organizerReadBody.registrations[0].user.email, undefined);
+    const nextRegistrationPage = await fetch(
+      `${baseUrl}/api/events/${createdEvent.id}/registrations?limit=1&cursor=${encodeURIComponent(organizerReadBody.nextCursor)}`,
+      { headers: { Authorization: `Bearer ${organizer.token}` } }
+    );
+    assert.equal(nextRegistrationPage.status, 200);
+    const nextRegistrationPageBody = await nextRegistrationPage.json();
+    assert.equal(nextRegistrationPageBody.registrations.length, 1);
+    assert.equal(nextRegistrationPageBody.hasMore, false);
+    assert.equal(nextRegistrationPageBody.registrations[0].user.username, attendee.user.username);
     const updatedOrganizerFeed = await fetch(`${baseUrl}/api/events`, { headers: organizerHeaders });
-    assert.equal((await updatedOrganizerFeed.json()).events.find((event) => event.id === createdEvent.id).registrationCount, 1);
+    assert.equal((await updatedOrganizerFeed.json()).events.find((event) => event.id === createdEvent.id).registrationCount, undefined);
   } finally {
     fs.writeFileSync(dataFile, originalDatabase);
   }
@@ -1718,12 +1843,21 @@ test("event organizer details follow the account's current profile", async () =>
   const created = await eventResponse.json();
   assert.equal(created.event.organizerUsername, "event_owner");
 
-  const profileUpdate = await fetch(`${baseUrl}/api/auth/profile`, {
+  const rejectedInlinePhoto = await fetch(`${baseUrl}/api/auth/profile`, {
     method: "PATCH",
     headers,
     body: JSON.stringify({
       username: "new_event_owner",
       profile: { name: "New Event Owner", faculty: "SEMS", department: "GEM", level: "400", role: "explorer", picture: "data:image/png;base64,bmV3" }
+    })
+  });
+  assert.equal(rejectedInlinePhoto.status, 400);
+  const profileUpdate = await fetch(`${baseUrl}/api/auth/profile`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({
+      username: "new_event_owner",
+      profile: { name: "New Event Owner", faculty: "SEMS", department: "GEM", level: "400", role: "explorer", picture: "https://cdn.example.test/new-profile.webp" }
     })
   });
   assert.equal(profileUpdate.status, 200);
@@ -1735,7 +1869,7 @@ test("event organizer details follow the account's current profile", async () =>
   assert.equal(updatedEvent.organizerName, "New Event Owner");
   assert.equal(updatedEvent.organizerUsername, "new_event_owner");
   assert.equal(updatedEvent.organizerFaculty, "SEMS");
-  assert.equal(updatedEvent.organizerPicture, "data:image/png;base64,bmV3");
+  assert.equal(updatedEvent.organizerPicture, "https://cdn.example.test/new-profile.webp");
 
   const engagementResponse = await fetch(`${baseUrl}/api/events/${created.event.id}/engagement`, {
     method: "PATCH",
@@ -1744,7 +1878,7 @@ test("event organizer details follow the account's current profile", async () =>
   });
   assert.equal(engagementResponse.status, 200);
   const engagement = await engagementResponse.json();
-  assert.equal(engagement.event.organizerPicture, "data:image/png;base64,bmV3");
+  assert.equal(engagement.event.organizerPicture, "https://cdn.example.test/new-profile.webp");
 });
 
 test("event creation retries reuse the original event after a lost response", async () => {
@@ -1924,6 +2058,14 @@ test("event edits enforce allowlisted fields, revision conflicts, shared validat
   assert.equal(firstPageResponse.status, 200);
   const firstPage = await firstPageResponse.json();
   assert.equal(firstPage.events.length, 1);
+  assert.equal("registrationFields" in firstPage.events[0], false);
+  const etag = firstPageResponse.headers.get("etag");
+  assert.ok(etag);
+  const cachedPage = await fetch(`${baseUrl}/api/events?limit=1`, {
+    headers: { ...headers, "If-None-Match": etag }
+  });
+  assert.equal(cachedPage.status, 304);
+  assert.equal(await cachedPage.text(), "");
   assert.equal(firstPage.hasMore, true);
   const ids = new Set(firstPage.events.map((event) => event.id));
   let cursor = firstPage.nextCursor;
@@ -1941,6 +2083,20 @@ test("event edits enforce allowlisted fields, revision conflicts, shared validat
     hasMore = page.hasMore;
   }
   for (const id of expectedDraftIds) assert.equal(ids.has(id), true);
+
+  const compressedFeedUrl = `${baseUrl}/api/events?limit=100`;
+  const compressedHeaders = { Authorization: headers.Authorization };
+  const brotliFeed = await getRawHttpResponse(compressedFeedUrl, {
+    ...compressedHeaders,
+    "Accept-Encoding": "br"
+  });
+  assert.equal(brotliFeed.headers["content-encoding"], "br");
+  assert.ok(brotliDecompressSync(brotliFeed.body).length > 1024);
+  const gzipFeed = await getRawHttpResponse(compressedFeedUrl, {
+    ...compressedHeaders,
+    "Accept-Encoding": "gzip"
+  });
+  assert.equal(gzipFeed.headers["content-encoding"], "gzip");
 
   const invalidLimit = await fetch(`${baseUrl}/api/events?limit=101`, { headers });
   assert.equal(invalidLimit.status, 400);
@@ -1983,7 +2139,7 @@ test("drafts are private and only their owner can permanently delete them", asyn
   assert.ok(!(await ownerEventsAfterDelete.json()).events.some((event) => event.id === draft.id));
 });
 
-test("event image data is rejected explicitly when Cloudinary storage is not configured", async () => {
+test("event banner data is rejected and direct uploads require configured Cloudinary storage", async () => {
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const owner = await createVerifiedAccount(baseUrl, "banner-storage@futa.edu.ng", "banner_storage");
   const headers = { "Content-Type": "application/json", Authorization: "Bearer " + owner.token };
@@ -2014,11 +2170,58 @@ test("event image data is rejected explicitly when Cloudinary storage is not con
         bannerImages: ["data:image/png;base64,iVBORw0KGgo="]
       })
     });
-    assert.equal(response.status, 503);
+    assert.equal(response.status, 400);
     const result = await response.json();
-    assert.match(result.error, /CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET/);
+    assert.match(result.error, /banner/i);
+    const signatureResponse = await fetch(`${baseUrl}/api/media/signature`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ type: "event-banner" })
+    });
+    assert.equal(signatureResponse.status, 503);
+    const signatureError = await signatureResponse.json();
+    assert.match(signatureError.error, /CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET/);
     const eventsResponse = await fetch(`${baseUrl}/api/events`, { headers });
     assert.ok(!(await eventsResponse.json()).events.some((event) => event.title === "Banner storage draft"));
+  } finally {
+    for (const [key, value] of Object.entries(previousVariables)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("direct media signatures are authenticated, scoped to the user's asset folder, and WebP-only", async () => {
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const owner = await createVerifiedAccount(baseUrl, "media-signature@futa.edu.ng", "media_signature");
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${owner.token}` };
+  const previousVariables = {
+    CLOUDINARY_CLOUD_NAME: process.env.CLOUDINARY_CLOUD_NAME,
+    CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
+    CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET
+  };
+  process.env.CLOUDINARY_CLOUD_NAME = "futapulse-test";
+  process.env.CLOUDINARY_API_KEY = "test-api-key";
+  process.env.CLOUDINARY_API_SECRET = "test-api-secret";
+  try {
+    const response = await fetch(`${baseUrl}/api/media/signature`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ type: "profile-photo" })
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.match(result.uploadUrl, /^https:\/\/api\.cloudinary\.com\/v1_1\/futapulse-test\/image\/upload$/);
+    assert.equal(result.params.folder, `futapulse/users/${owner.user.id}/profile`);
+    assert.equal(result.params.format, "webp");
+    assert.equal(result.params.transformation, "w_512,h_512,c_limit");
+    assert.match(result.signature, /^[a-f0-9]{40}$/i);
+    const unauthorized = await fetch(`${baseUrl}/api/media/signature`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "event-banner" })
+    });
+    assert.equal(unauthorized.status, 401);
   } finally {
     for (const [key, value] of Object.entries(previousVariables)) {
       if (value === undefined) delete process.env[key];
@@ -2219,10 +2422,39 @@ test("optional end-time publishing, custom audience labels, and organizer event 
     });
     assert.equal(unauthorizedClose.status, 403);
 
-    const closeResponse = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
+    const prematureOwnerClose = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
       method: "POST",
       headers: ownerHeaders,
       body: JSON.stringify({ expectedRevision: createdEvent.revision })
+    });
+    assert.equal(prematureOwnerClose.status, 409);
+    assert.equal((await prematureOwnerClose.json()).code, "EVENT_NOT_LIVE");
+
+    const liveStart = new Date(Date.now() - 60_000).toISOString();
+    const liveEnd = new Date(Date.now() + 60 * 60_000).toISOString();
+    const liveEventResponse = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        title: "Event Studio live close test",
+        category: "social",
+        activity: "Close only after this event has started",
+        date: liveStart,
+        startTime: liveStart,
+        endTime: liveEnd,
+        venue: "Test Hall",
+        audience: ["all"],
+        status: "Published",
+        allowSimilar: true
+      })
+    });
+    assert.equal(liveEventResponse.status, 201);
+    const liveEvent = (await liveEventResponse.json()).event;
+
+    const closeResponse = await fetch(`${baseUrl}/api/events/${liveEvent.id}/end`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ expectedRevision: liveEvent.revision })
     });
     assert.equal(closeResponse.status, 200);
     const closedEvent = (await closeResponse.json()).event;
@@ -2230,14 +2462,14 @@ test("optional end-time publishing, custom audience labels, and organizer event 
     assert.equal(closedEvent.isEnded, true);
     assert.equal(closedEvent.effectiveEndTime, closedEvent.manuallyEndedAt);
 
-    const closedRegistration = await fetch(`${baseUrl}/api/events/${createdEvent.id}/register`, {
+    const closedRegistration = await fetch(`${baseUrl}/api/events/${liveEvent.id}/register`, {
       method: "POST",
       headers: viewerHeaders,
       body: JSON.stringify({ answers: [{ fieldId: "fullName", value: "Test Attendee" }] })
     });
     assert.equal(closedRegistration.status, 409);
 
-    const closedRsvp = await fetch(`${baseUrl}/api/events/${createdEvent.id}/engagement`, {
+    const closedRsvp = await fetch(`${baseUrl}/api/events/${liveEvent.id}/engagement`, {
       method: "PATCH",
       headers: viewerHeaders,
       body: JSON.stringify({ type: "rsvp", attending: true })
@@ -2245,13 +2477,13 @@ test("optional end-time publishing, custom audience labels, and organizer event 
     assert.equal(closedRsvp.status, 409);
 
     const updatedViewerFeed = await fetch(`${baseUrl}/api/events`, { headers: viewerHeaders });
-    assert.ok(!(await updatedViewerFeed.json()).events.some((event) => event.id === createdEvent.id),
+    assert.ok(!(await updatedViewerFeed.json()).events.some((event) => event.id === liveEvent.id),
       "manual close removes an event from the active feed immediately");
     const ownerFeed = await fetch(`${baseUrl}/api/events`, { headers: ownerHeaders });
-    assert.ok((await ownerFeed.json()).events.some((event) => event.id === createdEvent.id),
+    assert.ok((await ownerFeed.json()).events.some((event) => event.id === liveEvent.id),
       "manually ended events remain in the organizer's recent archive");
 
-    const repeatedClose = await fetch(`${baseUrl}/api/events/${createdEvent.id}/end`, {
+    const repeatedClose = await fetch(`${baseUrl}/api/events/${liveEvent.id}/end`, {
       method: "POST",
       headers: ownerHeaders,
       body: JSON.stringify({ expectedRevision: closedEvent.revision })
@@ -2314,6 +2546,213 @@ test("cancelled events leave the public feed, stay in the owner's seven-day prof
   assert.ok(!(await finalOwnerEvents.json()).events.some((item) => item.id === endedEvent.id));
 });
 
+test("event chat enforces its organizer recap window, reactions, pins, moderation, and name-free profiles", async () => {
+  const originalDatabase = fs.readFileSync(dataFile, "utf8");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const owner = await createVerifiedAccount(baseUrl, "event-chat-owner@futa.edu.ng", "event_chat_owner");
+    const attendee = await createVerifiedAccount(baseUrl, "event-chat-attendee@futa.edu.ng", "event_chat_attendee");
+    const ownerHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${owner.token}` };
+    const attendeeHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${attendee.token}` };
+    for (const [headers, username, faculty, department, displayName] of [
+      [ownerHeaders, "event_chat_owner", "SEET", "EEE", "HiddenOwnerName"],
+      [attendeeHeaders, "event_chat_attendee", "SOC", "CSC", "HiddenAttendeeName"]
+    ]) {
+      const setup = await fetch(`${baseUrl}/api/profile/setup`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          username,
+          displayName,
+          faculty,
+          department,
+          level: "300",
+          role: "explorer"
+        })
+      });
+      assert.equal(setup.status, 200);
+    }
+
+    const startsAt = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const endsAt = new Date(Date.now() + 5 * 60_000).toISOString();
+    const event = createEvent({
+      id: "event-chat-lifecycle",
+      title: "Event Chat Lifecycle Test",
+      createdByUserId: owner.user.id,
+      date: startsAt,
+      startTime: startsAt,
+      endTime: endsAt
+    });
+    const database = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    database.events.push(event);
+    fs.writeFileSync(dataFile, JSON.stringify(database, null, 2));
+
+    const initialChatResponse = await fetch(`${baseUrl}/api/events/${event.id}/chat`);
+    assert.equal(initialChatResponse.status, 200);
+    assert.equal((await initialChatResponse.json()).chatWindow.readOnly, false);
+    const oversizedChatPage = await fetch(`${baseUrl}/api/events/${event.id}/chat?limit=41`);
+    assert.equal(oversizedChatPage.status, 400);
+
+    const attendeeMessageBody = {
+      content: "Question from the Computer Science student.",
+      clientMessageId: "attendee-message-request-1"
+    };
+    const attendeeMessageResponse = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify(attendeeMessageBody)
+    });
+    assert.equal(attendeeMessageResponse.status, 201);
+    const attendeeMessage = await attendeeMessageResponse.json();
+    assert.equal(attendeeMessage.message.id, attendeeMessage.messageId);
+    assert.equal(attendeeMessage.message.clientMessageId, attendeeMessageBody.clientMessageId);
+    assert.equal(attendeeMessage.message.author.isMine, true);
+    const attendeeRetryResponse = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify(attendeeMessageBody)
+    });
+    assert.equal(attendeeRetryResponse.status, 200);
+    assert.equal((await attendeeRetryResponse.json()).messageId, attendeeMessage.messageId);
+    const conflictingMessageRetry = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify({ ...attendeeMessageBody, content: "Different content with the same retry id." })
+    });
+    assert.equal(conflictingMessageRetry.status, 409);
+
+    const ownerMessageResponse = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ content: "Organizer update for everyone." })
+    });
+    assert.equal(ownerMessageResponse.status, 201);
+    const ownerMessage = await ownerMessageResponse.json();
+
+    const messagePage = await fetch(`${baseUrl}/api/events/${event.id}/chat`, { headers: attendeeHeaders });
+    const pageData = await messagePage.json();
+    assert.equal(pageData.messages.length, 2);
+    const firstChatPage = await (await fetch(`${baseUrl}/api/events/${event.id}/chat?limit=1`, { headers: attendeeHeaders })).json();
+    assert.equal(firstChatPage.messages.length, 1);
+    assert.equal(firstChatPage.hasMore, true);
+    const olderChatPage = await (await fetch(
+      `${baseUrl}/api/events/${event.id}/chat?limit=1&before=${encodeURIComponent(firstChatPage.nextCursor)}`,
+      { headers: attendeeHeaders }
+    )).json();
+    assert.equal(olderChatPage.messages.length, 1);
+    assert.equal(olderChatPage.hasMore, false);
+    assert.notEqual(firstChatPage.messages[0].id, olderChatPage.messages[0].id);
+    const attendeeMessageDto = pageData.messages.find((message) => message.id === attendeeMessage.messageId);
+    assert.equal(attendeeMessageDto.author.faculty, "SOC");
+    assert.equal(attendeeMessageDto.author.isOrganizer, false);
+    assert.equal(attendeeMessageDto.author.isMine, true);
+    assert.equal(Object.hasOwn(attendeeMessageDto.author, "username"), false);
+    assert.equal(JSON.stringify(pageData).includes("HiddenAttendeeName"), false);
+    assert.equal(JSON.stringify(pageData).includes("HiddenOwnerName"), false);
+    const organizerMessageDto = pageData.messages.find((message) => message.id === ownerMessage.messageId);
+    assert.equal(organizerMessageDto.author.isOrganizer, true);
+    assert.equal(organizerMessageDto.author.faculty, "SEET");
+    const eventFeed = await (await fetch(`${baseUrl}/api/events`, { headers: attendeeHeaders })).json();
+    const eventFeedCard = eventFeed.events.find((item) => item.id === event.id);
+    assert.equal(eventFeedCard.discussionSummary.messageCount, 2);
+    assert.ok(eventFeedCard.discussionSummary.preview);
+
+    const react = (emoji) => fetch(`${baseUrl}/api/events/${event.id}/chat/${attendeeMessage.messageId}/reactions`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify({ emoji })
+    });
+    assert.deepEqual(await (await react("👍")).json(), {
+      messageId: attendeeMessage.messageId,
+      emoji: "👍",
+      active: true
+    });
+    assert.equal((await react("👍")).status, 200);
+    assert.deepEqual(await (await react("😂")).json(), {
+      messageId: attendeeMessage.messageId,
+      emoji: "😂",
+      active: true
+    });
+    const reactionPage = await (await fetch(`${baseUrl}/api/events/${event.id}/chat`, { headers: attendeeHeaders })).json();
+    const reactedMessage = reactionPage.messages.find((message) => message.id === attendeeMessage.messageId);
+    assert.deepEqual(reactedMessage.reactions, [{ emoji: "😂", count: 1, selected: true }]);
+
+    const unauthorizedPin = await fetch(`${baseUrl}/api/events/${event.id}/chat/${attendeeMessage.messageId}/pin`, {
+      method: "PATCH",
+      headers: attendeeHeaders,
+      body: JSON.stringify({ pinned: true })
+    });
+    assert.equal(unauthorizedPin.status, 403);
+    const pinResponse = await fetch(`${baseUrl}/api/events/${event.id}/chat/${attendeeMessage.messageId}/pin`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ pinned: true })
+    });
+    assert.equal(pinResponse.status, 200);
+    const pinnedPage = await (await fetch(`${baseUrl}/api/events/${event.id}/chat`)).json();
+    assert.equal(pinnedPage.pinnedMessage.id, attendeeMessage.messageId);
+    assert.equal(pinnedPage.summary.isPinned, true);
+    const pinnedFeed = await (await fetch(`${baseUrl}/api/events`, { headers: attendeeHeaders })).json();
+    const pinnedSummary = pinnedFeed.events.find((item) => item.id === event.id).discussionSummary;
+    assert.equal(pinnedSummary.isPinned, true);
+    assert.equal(pinnedSummary.updatedAt, ownerMessage.message.createdAt);
+
+    const databaseBeforeEnd = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    const storedEvent = databaseBeforeEnd.events.find((item) => item.id === event.id);
+    storedEvent.endTime = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(dataFile, JSON.stringify(databaseBeforeEnd, null, 2));
+    const attendeeAfterEnd = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify({ content: "This attendee message should be rejected." })
+    });
+    assert.equal(attendeeAfterEnd.status, 409);
+    assert.equal((await attendeeAfterEnd.json()).chatWindow.organizerOnly, true);
+    const retryAfterEnd = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: attendeeHeaders,
+      body: JSON.stringify(attendeeMessageBody)
+    });
+    assert.equal(retryAfterEnd.status, 200);
+    assert.equal((await retryAfterEnd.json()).messageId, attendeeMessage.messageId);
+    const deleteMessage = await fetch(`${baseUrl}/api/events/${event.id}/chat/${attendeeMessage.messageId}`, {
+      method: "DELETE",
+      headers: ownerHeaders
+    });
+    assert.equal(deleteMessage.status, 200);
+    const afterDelete = await (await fetch(`${baseUrl}/api/events/${event.id}/chat`)).json();
+    assert.equal(afterDelete.pinnedMessage, null);
+    assert.equal(afterDelete.summary.messageCount, 1);
+    assert.ok(afterDelete.messages.some((message) => message.id === ownerMessage.messageId));
+
+    const organizerRecapMessage = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ content: "Final organizer recap message." })
+    });
+    assert.equal(organizerRecapMessage.status, 201);
+
+    const databaseAfterRecap = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    databaseAfterRecap.events.find((item) => item.id === event.id).endTime = new Date(Date.now() - 31 * 60_000).toISOString();
+    fs.writeFileSync(dataFile, JSON.stringify(databaseAfterRecap, null, 2));
+    for (const headers of [attendeeHeaders, ownerHeaders]) {
+      const readOnlyPost = await fetch(`${baseUrl}/api/events/${event.id}/chat`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "Posting is closed now." })
+      });
+      assert.equal(readOnlyPost.status, 409);
+      assert.equal((await readOnlyPost.json()).chatWindow.readOnly, true);
+    }
+    const retainedHistory = await fetch(`${baseUrl}/api/events/${event.id}/chat`);
+    const retainedData = await retainedHistory.json();
+    assert.equal(retainedData.messages.length, 2);
+    assert.equal(retainedData.summary.messageCount, 2);
+  } finally {
+    fs.writeFileSync(dataFile, originalDatabase);
+  }
+});
+
 test("account deletion removes events owned by that account", async () => {
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const owner = await createVerifiedAccount(baseUrl, "delete-owner@futa.edu.ng", "delete_owner");
@@ -2350,6 +2789,18 @@ test("account deletion removes events owned by that account", async () => {
     { recipientUserId: "another-user", eventId }
   ];
   localDatabase.engagementActions = [{ userId: owner.user.id, eventId: "another-event" }];
+  localDatabase.eventChatMessages = [
+    { eventId, messageId: "owned-event-chat-message", authorUserId: owner.user.id, content: "Owned event message" },
+    { eventId: "another-event", messageId: "authored-chat-message", authorUserId: owner.user.id, content: "Message in another thread" }
+  ];
+  localDatabase.eventChatReactions = [
+    { eventId, messageId: "owned-event-chat-message", userId: "another-user", emoji: "👍" },
+    { eventId: "another-event", messageId: "authored-chat-message", userId: owner.user.id, emoji: "😂" }
+  ];
+  localDatabase.eventChatStates = [
+    { eventId, pinnedMessageId: "owned-event-chat-message" },
+    { eventId: "another-event", pinnedMessageId: "authored-chat-message" }
+  ];
   fs.writeFileSync(dataFile, JSON.stringify(localDatabase));
 
   const deletion = await fetch(`${baseUrl}/api/auth/account`, {
@@ -2364,6 +2815,10 @@ test("account deletion removes events owned by that account", async () => {
   assert.deepEqual(afterDeletion.pushDevices, []);
   assert.deepEqual(afterDeletion.engagementActions, []);
   assert.deepEqual(afterDeletion.notificationJobs, []);
+  assert.deepEqual(afterDeletion.eventChatMessages, []);
+  assert.deepEqual(afterDeletion.eventChatReactions, []);
+  assert.equal(afterDeletion.eventChatStates.length, 1);
+  assert.equal(afterDeletion.eventChatStates[0].pinnedMessageId, "");
 });
 
 test("event reports are rate-limited by client IP when the caller is not authenticated", async () => {

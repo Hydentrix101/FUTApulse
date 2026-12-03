@@ -6,6 +6,7 @@ const express = require("express");
 require("express-async-errors");
 const cors = require("cors");
 const compression = require("compression");
+const generateETag = require("etag");
 const helmet = require("helmet");
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const morgan = require("morgan");
@@ -19,7 +20,6 @@ const { createAdapter: createSocketRedisAdapter } = require("@socket.io/redis-ad
 const { createClient: createRedisClient } = require("redis");
 const webPush = require("web-push");
 const cloudinary = require("cloudinary").v2;
-const multer = require("multer");
 
 if (fs.existsSync(path.join(__dirname, ".env"))) process.loadEnvFile(path.join(__dirname, ".env"));
 
@@ -91,6 +91,8 @@ const FEEDBACK_EMAIL = "immanuelidowu1@gmail.com";
 const FUTAPULSE_ADMIN_EMAIL = String(process.env.FUTAPULSE_ADMIN_EMAIL || FEEDBACK_EMAIL).trim().toLowerCase();
 const EMAIL_CHALLENGE_TTL = 15 * 60 * 1000;
 const EVENT_REPORT_REVIEW_THRESHOLD = 5;
+const EVENT_CHAT_REACTIONS = ["👍", "👎", "😂", "😢"];
+const EVENT_CHAT_RECAP_WINDOW_MS = 30 * 60_000;
 const googleOAuthClient = new OAuth2Client(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI);
 
 function getGooglePopupRedirectUri(request) {
@@ -111,7 +113,7 @@ const EVENT_EDITABLE_FIELDS = new Set([
   "title", "category", "activity", "date", "startTime", "endTime", "venue",
   "venueLandmark", "meetingUrl", "infoUrl", "audience", "audienceLabel", "status", "banner",
   "bannerImages", "clientRequestId", "expectedRevision", "allowSimilar",
-  "requiresCustomRegistration", "registrationFields"
+  "requiresRegistration", "requiresCustomRegistration", "registrationFields"
 ]);
 const NOTIFICATION_CATEGORIES = ["academic", "tech", "social", "religious", "sports", "seminars"];
 const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze(Object.fromEntries(NOTIFICATION_CATEGORIES.map((category) => [category, true])));
@@ -298,14 +300,12 @@ function validateEvent(event) {
   }
   const banners = event.bannerImages === undefined ? [] : event.bannerImages;
   if (!Array.isArray(banners) || banners.length > 5
-    || banners.some((image) => typeof image !== "string" || image.length > 2_500_000
-      || image && !image.startsWith("data:image/") && !image.startsWith("/")
-        && !/^https?:\/\//i.test(image))) {
+    || banners.some((image) => typeof image !== "string" || image.length > 2048
+      || image && !image.startsWith("/") && !/^https:\/\//i.test(image))) {
     return "An event may contain at most five valid banner images.";
   }
-  if (event.banner !== undefined && (typeof event.banner !== "string" || event.banner.length > 2_500_000
-    || event.banner && !event.banner.startsWith("data:image/") && !event.banner.startsWith("/")
-      && !/^https?:\/\//i.test(event.banner))) {
+  if (event.banner !== undefined && (typeof event.banner !== "string" || event.banner.length > 2048
+    || event.banner && !event.banner.startsWith("/") && !/^https:\/\//i.test(event.banner))) {
     return "The event banner is invalid.";
   }
   if (event.clientRequestId !== undefined
@@ -330,12 +330,49 @@ function validateEvent(event) {
   return null;
 }
 
+function registrationIsRequired(event) {
+  return typeof event?.requiresRegistration === "boolean"
+    ? event.requiresRegistration
+    : event?.requiresCustomRegistration === true;
+}
+
+function registrationAnswerType(field) {
+  if (field?.answerType !== undefined) return field.answerType;
+  return field?.type === "select" ? "options" : field?.type;
+}
+
+function normalizeStoredRegistrationConfiguration(event) {
+  const requiresRegistration = registrationIsRequired(event);
+  const registrationFields = (Array.isArray(event?.registrationFields) ? event.registrationFields : [])
+    .map((field) => {
+      const question = field.question ?? field.label ?? "";
+      const answerType = registrationAnswerType(field);
+      return {
+        ...field,
+        question,
+        answerType,
+        label: question,
+        type: answerType === "options" ? "select" : answerType,
+        options: Array.isArray(field.options) ? field.options : [],
+        required: field.required !== false
+      };
+    });
+  return {
+    requiresRegistration,
+    requiresCustomRegistration: requiresRegistration,
+    registrationFields
+  };
+}
+
 function validateRegistrationConfiguration(event) {
-  const requiresCustomRegistration = event.requiresCustomRegistration === undefined
-    ? false
-    : event.requiresCustomRegistration;
+  const requiresRegistration = event.requiresRegistration === undefined
+    ? event.requiresCustomRegistration === undefined ? false : event.requiresCustomRegistration
+    : event.requiresRegistration;
   const fields = event.registrationFields === undefined ? [] : event.registrationFields;
-  if (typeof requiresCustomRegistration !== "boolean") {
+  if (typeof requiresRegistration !== "boolean") {
+    return { error: "requiresRegistration must be true or false." };
+  }
+  if (event.requiresCustomRegistration !== undefined && typeof event.requiresCustomRegistration !== "boolean") {
     return { error: "requiresCustomRegistration must be true or false." };
   }
   if (!Array.isArray(fields) || fields.length > 30) {
@@ -348,47 +385,57 @@ function validateRegistrationConfiguration(event) {
       return { error: "Each registration field must be an object." };
     }
     const id = typeof field.id === "string" ? field.id.trim() : "";
-    const label = typeof field.label === "string" ? field.label.trim() : "";
+    const rawQuestion = field.question === undefined ? field.label : field.question;
+    const question = typeof rawQuestion === "string" ? rawQuestion.trim() : "";
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || ids.has(id)) {
       return { error: "Each registration field must have a unique valid id." };
     }
-    if (!label || label.length > 120) {
-      return { error: "Each registration field needs a label no longer than 120 characters." };
+    if (!question || question.length > 120) {
+      return { error: "Each registration field needs a question no longer than 120 characters." };
     }
-    if (!["text", "select", "number"].includes(field.type)) {
-      return { error: "Registration field type must be text, select, or number." };
+    const answerType = registrationAnswerType(field);
+    if (!["text", "options", "number"].includes(answerType)) {
+      return { error: "Registration answerType must be text, number, or options." };
     }
     if (field.required !== undefined && typeof field.required !== "boolean") {
-      return { error: `The required setting for "${label}" must be true or false.` };
+      return { error: `The required setting for "${question}" must be true or false.` };
     }
     const options = field.options === undefined ? [] : field.options;
     if (!Array.isArray(options) || options.length > 30
       || options.some((option) => typeof option !== "string" || !option.trim() || option.trim().length > 120)) {
-      return { error: `Options for "${label}" must be non-empty strings no longer than 120 characters.` };
+      return { error: `Options for "${question}" must be non-empty strings no longer than 120 characters.` };
     }
     const normalizedOptions = options.map((option) => option.trim());
     if (new Set(normalizedOptions.map((option) => option.toLowerCase())).size !== normalizedOptions.length) {
-      return { error: `Options for "${label}" must be unique.` };
+      return { error: `Options for "${question}" must be unique.` };
     }
-    if (field.type === "select" && normalizedOptions.length < 2) {
-      return { error: `Select field "${label}" must have at least two options.` };
+    if (answerType === "options" && normalizedOptions.length < 2) {
+      return { error: `Options question "${question}" must have at least two options.` };
     }
-    if (field.type !== "select" && normalizedOptions.length) {
-      return { error: `Only select fields may define options ("${label}").` };
+    if (answerType !== "options" && normalizedOptions.length) {
+      return { error: `Only options questions may define options ("${question}").` };
     }
     ids.add(id);
     normalizedFields.push({
       id,
-      label,
-      type: field.type,
+      question,
+      answerType,
+      label: question,
+      type: answerType === "options" ? "select" : answerType,
       options: normalizedOptions,
       required: field.required !== false
     });
   }
-  if (requiresCustomRegistration && !normalizedFields.length) {
+  if (requiresRegistration && !normalizedFields.length) {
     return { error: "Add at least one registration field or turn off custom registration." };
   }
-  return { value: { requiresCustomRegistration, registrationFields: normalizedFields } };
+  return {
+    value: {
+      requiresRegistration,
+      requiresCustomRegistration: requiresRegistration,
+      registrationFields: normalizedFields
+    }
+  };
 }
 
 function validateRegistrationAnswers(fields, submittedAnswers) {
@@ -413,37 +460,64 @@ function validateRegistrationAnswers(fields, submittedAnswers) {
   const answers = [];
   for (const field of fields) {
     const submitted = answersById.get(field.id);
+    const question = field.question || field.label;
+    const answerType = registrationAnswerType(field);
     const isEmpty = submitted === undefined || submitted === null
       || typeof submitted === "string" && !submitted.trim();
     if (isEmpty) {
-      if (field.required) return { error: `Please answer "${field.label}".` };
+      if (field.required) return { error: `Please answer "${question}".` };
       continue;
     }
     let answer;
-    if (field.type === "text") {
+    if (answerType === "text") {
       if (typeof submitted !== "string" || submitted.trim().length > 2000) {
-        return { error: `"${field.label}" must be text no longer than 2000 characters.` };
+        return { error: `"${question}" must be text no longer than 2000 characters.` };
       }
       answer = submitted.trim();
-      if (!answer && field.required) return { error: `Please answer "${field.label}".` };
+      if (!answer && field.required) return { error: `Please answer "${question}".` };
       if (!answer) continue;
-    } else if (field.type === "number") {
+    } else if (answerType === "number") {
       answer = typeof submitted === "number" ? submitted
         : typeof submitted === "string" && submitted.trim() ? Number(submitted) : NaN;
-      if (!Number.isFinite(answer)) return { error: `"${field.label}" must be a valid number.` };
+      if (!Number.isFinite(answer)) return { error: `"${question}" must be a valid number.` };
     } else {
       if (typeof submitted !== "string" || !field.options.includes(submitted.trim())) {
-        return { error: `Choose a valid option for "${field.label}".` };
+        return { error: `Choose a valid option for "${question}".` };
       }
       answer = submitted.trim();
     }
-    answers.push({ fieldId: field.id, label: field.label, answer });
+    answers.push({ fieldId: field.id, label: question, answer });
   }
   return { value: answers };
 }
 
 function getUnsupportedEventFields(payload) {
   return Object.keys(payload || {}).filter((field) => !EVENT_EDITABLE_FIELDS.has(field));
+}
+
+function stripInlineImageData(value) {
+  if (typeof value === "string") return value.startsWith("data:image/") ? "" : value;
+  if (Array.isArray(value)) return value.map(stripInlineImageData);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripInlineImageData(item)]));
+  }
+  return value;
+}
+
+function sendConditionallyCachedJson(request, response, payload, cacheControl) {
+  const serialized = JSON.stringify(payload);
+  const etag = generateETag(serialized);
+  response.set("Cache-Control", cacheControl);
+  response.vary("Authorization");
+  response.set("ETag", etag);
+  const requestTags = String(request.get("if-none-match") || "").split(",").map((tag) => tag.trim());
+  const matches = requestTags.some((tag) => tag === "*" || tag === etag
+    || tag.replace(/^W\//, "") === etag.replace(/^W\//, ""));
+  if (matches) {
+    response.status(304).end();
+    return true;
+  }
+  return false;
 }
 
 function isValidEventRevision(value) {
@@ -458,7 +532,9 @@ function getCurrentOrganizerMetadata(user) {
     organizerName: profile.name || user.username || "Campus Organizer",
     organizerUsername: user.username,
     organizerFaculty: profile.faculty || "",
-    organizerPicture: profile.picture || `/Faculty%20Logo/${encodeURIComponent(logoFaculty)}.png`
+    organizerPicture: typeof profile.picture === "string" && !profile.picture.startsWith("data:image/")
+      ? profile.picture
+      : `/Faculty%20Logo/${encodeURIComponent(logoFaculty)}.png`
   };
 }
 
@@ -593,8 +669,26 @@ function toPublicEvent(event, viewerId = "") {
     publicEvent.isHyped = Array.isArray(hypedUserIds) && hypedUserIds.includes(String(viewerId));
     publicEvent.isReminded = Array.isArray(reminderUserIds) && reminderUserIds.includes(String(viewerId));
   }
-  return publicEvent;
+  return stripInlineImageData(publicEvent);
 }
+
+function toPublicFeedEvent(event, viewerId = "") {
+  const { registrationFields, registrationCount, ...feedEvent } = toPublicEvent(event, viewerId);
+  return feedEvent;
+}
+
+const FEED_EVENT_SELECT = [
+  "eventId", "revision", "ownerUserId", "status", "category", "startsAt", "endsAt",
+  "manuallyEndedAt", "requiresRegistration", "requiresCustomRegistration", "createdAt", "updatedAt",
+  "record.id", "record.title", "record.category", "record.activity", "record.date", "record.startTime",
+  "record.endTime", "record.effectiveEndTime", "record.status", "record.createdByUserId",
+  "record.organizerName", "record.organizerPicture", "record.organizerFaculty", "record.faculty",
+  "record.venue", "record.venueLandmark", "record.meetingUrl", "record.infoUrl", "record.banner",
+  "record.bannerImages", "record.audience", "record.audienceLabel", "record.turnoutCount",
+  "record.rsvpCount", "record.flameCount", "record.reminderCount", "record.turnoutBreakdown",
+  "record.recapPhotos", "record.recapPublishedAt", "record.cancelledAt", "record.cancellationExpiresAt",
+  "record.manuallyEndedAt", "record.updatedAt", "record.createdAt", "record.revision"
+].join(" ");
 
 function getEventDuplicateMatches(database, candidate, excludedEventId = "") {
   return database.events
@@ -641,13 +735,16 @@ const eventRecordSchema = new mongoose.Schema({
   endsAt: { type: Date, default: null, index: true },
   manuallyEndedAt: { type: Date, default: null },
   lastAnnouncementAt: { type: Date, default: null },
+  requiresRegistration: { type: Boolean, default: false },
   requiresCustomRegistration: { type: Boolean, default: false },
   registrationFields: {
     type: [{
       _id: false,
       id: { type: String, required: true },
-      label: { type: String, required: true },
-      type: { type: String, enum: ["text", "select", "number"], required: true },
+      question: { type: String },
+      answerType: { type: String, enum: ["text", "number", "options"] },
+      label: { type: String },
+      type: { type: String, enum: ["text", "select", "number"] },
       options: { type: [String], default: [] },
       required: { type: Boolean, default: true }
     }],
@@ -698,6 +795,39 @@ eventViewSchema.index({ eventId: 1, userId: 1 }, { unique: true });
 eventViewSchema.index({ eventId: 1, createdAt: -1 });
 const EventView = mongoose.models.FutapulseEventView
   || mongoose.model("FutapulseEventView", eventViewSchema, "event_views");
+const eventChatMessageSchema = new mongoose.Schema({
+  messageId: { type: String, required: true, unique: true },
+  eventId: { type: String, required: true },
+  authorUserId: { type: String, required: true },
+  clientMessageId: { type: String },
+  content: { type: String, required: true, maxlength: 1000 },
+  createdAt: { type: Date, default: Date.now },
+  deletedAt: { type: Date, default: null }
+}, { versionKey: false });
+eventChatMessageSchema.index({ eventId: 1, createdAt: -1, messageId: -1 });
+eventChatMessageSchema.index({ eventId: 1, deletedAt: 1, createdAt: -1 });
+eventChatMessageSchema.index(
+  { eventId: 1, authorUserId: 1, clientMessageId: 1 },
+  { unique: true, partialFilterExpression: { clientMessageId: { $type: "string" } } }
+);
+const EventChatMessage = mongoose.models.FutapulseEventChatMessage
+  || mongoose.model("FutapulseEventChatMessage", eventChatMessageSchema, "event_chat_messages");
+const eventChatReactionSchema = new mongoose.Schema({
+  eventId: { type: String, required: true },
+  messageId: { type: String, required: true },
+  userId: { type: String, required: true },
+  emoji: { type: String, enum: ["👍", "👎", "😂", "😢"], required: true }
+}, { timestamps: true, versionKey: false });
+eventChatReactionSchema.index({ messageId: 1, userId: 1 }, { unique: true });
+eventChatReactionSchema.index({ eventId: 1, messageId: 1, emoji: 1 });
+const EventChatReaction = mongoose.models.FutapulseEventChatReaction
+  || mongoose.model("FutapulseEventChatReaction", eventChatReactionSchema, "event_chat_reactions");
+const eventChatStateSchema = new mongoose.Schema({
+  eventId: { type: String, required: true, unique: true },
+  pinnedMessageId: { type: String, default: "" }
+}, { timestamps: true, versionKey: false });
+const EventChatState = mongoose.models.FutapulseEventChatState
+  || mongoose.model("FutapulseEventChatState", eventChatStateSchema, "event_chat_states");
 const recapPromptDismissalSchema = new mongoose.Schema({
   eventId: { type: String, required: true },
   userId: { type: String, required: true },
@@ -1099,6 +1229,51 @@ function configureCloudinary() {
   return true;
 }
 
+function getCloudinaryUploadConfiguration(type, userId, eventId = "") {
+  const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || "").trim();
+  const apiKey = String(process.env.CLOUDINARY_API_KEY || "").trim();
+  const apiSecret = String(process.env.CLOUDINARY_API_SECRET || "").trim();
+  const typeFolder = type === "event-banner" ? "event-banners"
+    : type === "event-recap" ? `event-recaps/${eventId}`
+      : "profile";
+  const folder = `futapulse/users/${String(userId)}/${typeFolder}`;
+  const transformation = type === "profile-photo"
+    ? "w_512,h_512,c_limit"
+    : type === "event-recap" ? "w_1600,h_1600,c_limit" : "w_1280,h_1280,c_limit";
+  const timestamp = Math.floor(Date.now() / 1000);
+  const params = {
+    folder,
+    format: "webp",
+    quality: "auto",
+    timestamp,
+    transformation
+  };
+  return {
+    apiKey,
+    cloudName,
+    params,
+    signature: cloudinary.utils.api_sign_request(params, apiSecret),
+    uploadUrl: `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`
+  };
+}
+
+function isOwnedCloudinaryImageUrl(value, userId, assetType, eventId = "") {
+  if (typeof value !== "string" || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.hostname !== "res.cloudinary.com") return false;
+    const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || "").trim();
+    const expectedFolder = assetType === "event-banner" ? "event-banners"
+      : assetType === "event-recap" ? `event-recaps/${eventId}`
+        : "profile";
+    const path = decodeURIComponent(url.pathname);
+    return path.startsWith(`/${cloudName}/image/upload/`)
+      && path.includes(`/futapulse/users/${String(userId)}/${expectedFolder}/`);
+  } catch {
+    return false;
+  }
+}
+
 function getMissingCloudinaryVariables() {
   return ["CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"]
     .filter((variable) => !String(process.env[variable] || "").trim());
@@ -1128,112 +1303,21 @@ function cloudinaryErrorMessage(error, assetLabel) {
   return `The ${assetLabel} could not be saved to Cloudinary. Please try again.`;
 }
 
-const recapImageUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { files: 5, fileSize: 5 * 1024 * 1024 },
-  fileFilter: (request, file, callback) => {
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
-      callback(new Error("Recap photos must be JPEG, PNG, or WebP images."));
-      return;
-    }
-    callback(null, true);
-  }
-});
-
-function uploadRecapImage(buffer, eventId) {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream({
-      folder: `futapulse/event-recaps/${String(eventId).replace(/[^a-zA-Z0-9_-]/g, "_")}`,
-      resource_type: "image",
-      format: "webp",
-      quality: "auto",
-      fetch_format: "auto",
-      transformation: [{ width: 1600, height: 1600, crop: "limit" }]
-    }, (error, result) => {
-      if (error) reject(error);
-      else resolve(result);
-    });
-    stream.end(buffer);
-  });
-}
-
-function uploadEventBannerImage(buffer, eventId) {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream({
-      folder: `futapulse/event-banners/${String(eventId).replace(/[^a-zA-Z0-9_-]/g, "_")}`,
-      resource_type: "image",
-      format: "webp",
-      quality: "auto",
-      fetch_format: "auto",
-      transformation: [{ width: 1280, height: 1280, crop: "limit" }]
-    }, (error, result) => {
-      if (error) reject(error);
-      else resolve(result);
-    });
-    stream.end(buffer);
-  });
-}
-
-function decodeEventBannerDataUrl(dataUrl) {
-  const match = /^data:(image\/(?:jpeg|png|webp));base64,([a-zA-Z0-9+/]+={0,2})$/.exec(dataUrl);
-  if (!match) throw new Error("An event banner must be a JPEG, PNG, or WebP image.");
-  const buffer = Buffer.from(match[2], "base64");
-  const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-  const isPng = buffer.length >= 8
-    && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  const isWebp = buffer.length >= 12
-    && buffer.toString("ascii", 0, 4) === "RIFF"
-    && buffer.toString("ascii", 8, 12) === "WEBP";
-  if (!isJpeg && !isPng && !isWebp) throw new Error("An event banner does not match its declared image format.");
-  return buffer;
-}
-
-async function externalizeEventBanners(event) {
+async function externalizeEventBanners(event, userId, trustedExisting = []) {
   const sourceImages = Array.isArray(event.bannerImages) && event.bannerImages.length
     ? event.bannerImages
     : event.banner ? [event.banner] : [];
   if (sourceImages.length > 5) throw new Error("An event can contain at most five banner images.");
   if (sourceImages.some((image) => typeof image !== "string")) throw new Error("An event banner image is invalid.");
-  if (!sourceImages.some((image) => typeof image === "string" && image.startsWith("data:image/"))) {
-    if (sourceImages.some((image) => image && !image.startsWith("/") && !/^https?:\/\//i.test(image))) {
-      throw new Error("Event banner URLs must use HTTP or HTTPS.");
-    }
-    return { ...event, bannerImages: sourceImages, banner: sourceImages[0] || "" };
-  }
-  if (!configureCloudinary()) {
-    const error = new Error(`Event banner storage is not configured. Add ${getMissingCloudinaryVariables().join(", ")} to the server environment.`);
-    error.code = "EVENT_BANNER_STORAGE_UNAVAILABLE";
+  if (sourceImages.some((image) => image.startsWith("data:image/")
+    || image && !image.startsWith("/Faculty%20Logo/")
+      && !trustedExisting.includes(image)
+      && !isOwnedCloudinaryImageUrl(image, userId, "event-banner"))) {
+    const error = new Error("Upload event banners directly to your image storage before saving the event.");
+    error.code = "EVENT_BANNER_DIRECT_UPLOAD_REQUIRED";
     throw error;
   }
-
-  const uploads = await Promise.allSettled(sourceImages.map(async (image) => {
-    if (typeof image !== "string") throw new Error("An event banner image is invalid.");
-    if (!image.startsWith("data:image/")) return { url: image, publicId: "" };
-    const uploaded = await uploadEventBannerImage(decodeEventBannerDataUrl(image), event.id);
-    return { url: uploaded.secure_url, publicId: uploaded.public_id };
-  }));
-  const failedUpload = uploads.find((result) => result.status === "rejected");
-  if (failedUpload) {
-    await Promise.all(uploads.filter((result) => result.status === "fulfilled" && result.value.publicId).map(async (result) => {
-      try {
-        await cloudinary.uploader.destroy(result.value.publicId, { resource_type: "image" });
-      } catch (cleanupError) {
-        console.error("Unable to remove an unreferenced event banner after upload failure.", {
-          category: classifyCloudinaryError(cleanupError),
-          status: Number(cleanupError?.http_code || cleanupError?.statusCode || cleanupError?.status) || null
-        });
-      }
-    }));
-    const error = failedUpload.reason;
-    error.code = "EVENT_BANNER_UPLOAD_FAILED";
-    throw error;
-  }
-  const bannerImages = uploads.map((result) => result.value.url);
-  return { ...event, bannerImages, banner: bannerImages[0] || "" };
-}
-
-function eventBannerUploadErrorMessage(error) {
-  return cloudinaryErrorMessage(error, "Event image");
+  return { ...event, bannerImages: sourceImages, banner: sourceImages[0] || "" };
 }
 
 function describeWebPushFailure(error, endpoint) {
@@ -2082,7 +2166,7 @@ function eventDocumentFromRecord(event) {
   const startsAt = eventStartDate(event);
   const endsAt = eventEndDate(event);
   const registrationConfiguration = validateRegistrationConfiguration(event).value
-    || { requiresCustomRegistration: false, registrationFields: [] };
+    || { requiresRegistration: false, requiresCustomRegistration: false, registrationFields: [] };
   return {
     eventId: String(event.id),
     revision: isValidEventRevision(event.revision) ? event.revision : 1,
@@ -2138,7 +2222,7 @@ function isEventVisibleToFeed(event, viewerId, now = Date.now()) {
       && (isWithinEventDisplayWindow(event, now) || isPublicRecapVisible(event, now));
 }
 
-async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions = null) {
+async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions = null, feedOnly = false) {
   if (!isMongoConnected()) {
     const database = readDatabase();
     const eventRegistrations = database.eventRegistrations || [];
@@ -2149,18 +2233,23 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
       .map((user) => [String(user.id), String(user.profile?.faculty || "").trim()])
       .filter(([, faculty]) => faculty));
     const localEvents = database.events.map((event) => {
+      const eventWithRegistrationConfiguration = {
+        ...event,
+        ...normalizeStoredRegistrationConfiguration(event)
+      };
+      const requiresRegistration = registrationIsRequired(eventWithRegistrationConfiguration);
       const attendees = Array.isArray(event.attendeeUserIds)
         ? [...new Set(event.attendeeUserIds.map(String))].map((userId) => ({ userId }))
         : [];
       const eventWithRegistration = viewerId
         ? {
-          ...event,
-          isRegistered: Boolean(event.requiresCustomRegistration && registeredEventIds.has(String(event.id))),
-          ...(event.requiresCustomRegistration && String(event.createdByUserId || "") === String(viewerId)
+          ...eventWithRegistrationConfiguration,
+          isRegistered: Boolean(requiresRegistration && registeredEventIds.has(String(event.id))),
+          ...(requiresRegistration && String(event.createdByUserId || "") === String(viewerId)
             ? { registrationCount: eventRegistrations.filter((registration) => String(registration.eventId) === String(event.id)).length }
             : {})
         }
-        : event;
+        : eventWithRegistrationConfiguration;
       return attendees.length
         ? {
           ...eventWithRegistration,
@@ -2243,11 +2332,11 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
         ]
       });
     }
-    const candidates = await EventRecord.find(conditions.length > 1 ? { $and: conditions } : filter)
+    let query = EventRecord.find(conditions.length > 1 ? { $and: conditions } : filter)
       .sort({ createdAt: -1, eventId: -1 })
-      .limit(pageOptions.limit + 1)
-      .lean()
-      .exec();
+      .limit(pageOptions.limit + 1);
+    if (feedOnly) query = query.select(FEED_EVENT_SELECT);
+    const candidates = await query.lean().exec();
     const hasMore = candidates.length > pageOptions.limit;
     records = candidates.slice(0, pageOptions.limit);
     pageResult = {
@@ -2255,13 +2344,21 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
       hasMore
     };
   } else {
-    records = await EventRecord.find(filter).lean().exec();
+    let query = EventRecord.find(filter);
+    if (feedOnly) query = query.select(FEED_EVENT_SELECT);
+    records = await query.lean().exec();
   }
   const events = records.map((item) => item.record && ({
     ...item.record,
     manuallyEndedAt: item.manuallyEndedAt || item.record.manuallyEndedAt || null,
-    requiresCustomRegistration: item.requiresCustomRegistration ?? item.record.requiresCustomRegistration ?? false,
-    registrationFields: item.registrationFields ?? item.record.registrationFields ?? [],
+    ...normalizeStoredRegistrationConfiguration({
+      ...item.record,
+      requiresRegistration: item.requiresRegistration
+        ?? item.record.requiresRegistration
+        ?? item.requiresCustomRegistration
+        ?? item.record.requiresCustomRegistration,
+      registrationFields: feedOnly ? [] : item.registrationFields ?? item.record.registrationFields
+    }),
     revision: isValidEventRevision(item.revision) ? item.revision : isValidEventRevision(item.record.revision) ? item.record.revision : 1
   })).filter(Boolean);
   if (!events.length) return pageOptions
@@ -2269,7 +2366,10 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
     : events;
   const eventIds = events.map((event) => String(event.id));
   const customEventRecords = records.filter((record) => (
-    record.requiresCustomRegistration ?? record.record?.requiresCustomRegistration
+    record.requiresRegistration
+      ?? record.record?.requiresRegistration
+      ?? record.requiresCustomRegistration
+      ?? record.record?.requiresCustomRegistration
   ));
   const customRecordIds = customEventRecords.map((record) => record._id).filter(Boolean);
   const ownerCustomEventRecords = customEventRecords.filter((record) => (
@@ -2287,7 +2387,7 @@ async function listStoredEvents(viewerId = "", onlyVisible = false, pageOptions 
         userId: new mongoose.Types.ObjectId(viewerId)
       }).select("eventId").lean().exec()
       : Promise.resolve([]),
-    ownerCustomRecordIds.length
+    !feedOnly && ownerCustomRecordIds.length
       ? EventRegistration.aggregate([
         { $match: { eventId: { $in: ownerCustomRecordIds } } },
         { $group: { _id: "$eventId", count: { $sum: 1 } } }
@@ -2405,12 +2505,22 @@ async function decorateOwnerRecapDismissals(events, viewerId) {
 }
 
 async function findStoredEvent(eventId) {
-  if (!isMongoConnected()) return readDatabase().events.find((item) => String(item.id) === String(eventId)) || null;
+  if (!isMongoConnected()) {
+    const event = readDatabase().events.find((item) => String(item.id) === String(eventId));
+    return event ? { ...event, ...normalizeStoredRegistrationConfiguration(event) } : null;
+  }
   const record = await EventRecord.findOne({ eventId: String(eventId) }).lean().exec();
   return record ? {
     ...record.record,
     requiresCustomRegistration: record.requiresCustomRegistration ?? record.record?.requiresCustomRegistration ?? false,
-    registrationFields: record.registrationFields ?? record.record?.registrationFields ?? []
+    ...normalizeStoredRegistrationConfiguration({
+      ...record.record,
+      requiresRegistration: record.requiresRegistration
+        ?? record.record?.requiresRegistration
+        ?? record.requiresCustomRegistration
+        ?? record.record?.requiresCustomRegistration,
+      registrationFields: record.registrationFields ?? record.record?.registrationFields
+    })
   } : null;
 }
 
@@ -2552,6 +2662,14 @@ async function deleteStoredEvent(eventId) {
     database.eventRegistrations = (database.eventRegistrations || []).filter((item) => String(item.eventId) !== String(eventId));
     database.eventReports = (database.eventReports || []).filter((item) => String(item.eventId) !== String(eventId));
     database.eventViews = (database.eventViews || []).filter((item) => String(item.eventId) !== String(eventId));
+    const deletedMessageIds = new Set((database.eventChatMessages || [])
+      .filter((item) => String(item.eventId) === String(eventId))
+      .map((item) => String(item.messageId)));
+    database.eventChatMessages = (database.eventChatMessages || []).filter((item) => String(item.eventId) !== String(eventId));
+    database.eventChatReactions = (database.eventChatReactions || []).filter((item) => (
+      String(item.eventId) !== String(eventId) && !deletedMessageIds.has(String(item.messageId))
+    ));
+    database.eventChatStates = (database.eventChatStates || []).filter((item) => String(item.eventId) !== String(eventId));
     database.recapPromptDismissals = (database.recapPromptDismissals || []).filter((item) => String(item.eventId) !== String(eventId));
     database.engagementActionIds = (database.engagementActionIds || []).filter((actionKey) => {
       const separator = String(actionKey).indexOf(":");
@@ -2568,6 +2686,9 @@ async function deleteStoredEvent(eventId) {
     EventReport.deleteOne({ eventId: String(eventId) }).exec(),
     EngagementAction.deleteMany({ eventId: String(eventId) }).exec(),
     EventView.deleteMany({ eventId: String(eventId) }).exec(),
+    EventChatMessage.deleteMany({ eventId: String(eventId) }).exec(),
+    EventChatReaction.deleteMany({ eventId: String(eventId) }).exec(),
+    EventChatState.deleteOne({ eventId: String(eventId) }).exec(),
     RecapPromptDismissal.deleteMany({ eventId: String(eventId) }).exec(),
     cancelEventEndedRecapPrompts(eventId),
     NotificationJob.updateMany({
@@ -2582,11 +2703,26 @@ async function deleteStoredEventsForOwner(ownerUserId) {
   if (!isMongoConnected()) {
     const database = readDatabase();
     const ownedIds = new Set(database.events.filter((event) => String(event.createdByUserId || "") === ownerId).map((event) => String(event.id)));
+    const authoredMessageIds = new Set((database.eventChatMessages || [])
+      .filter((message) => String(message.authorUserId) === ownerId)
+      .map((message) => String(message.messageId)));
     database.events = database.events.filter((event) => !ownedIds.has(String(event.id)));
     database.eventRegistrations = (database.eventRegistrations || []).filter((item) => !ownedIds.has(String(item.eventId)) && String(item.userId) !== ownerId);
     database.eventReports = (database.eventReports || []).filter((item) => !ownedIds.has(String(item.eventId)));
     database.notificationJobs = (database.notificationJobs || []).filter((item) => !ownedIds.has(String(item.eventId)));
     database.eventViews = (database.eventViews || []).filter((item) => !ownedIds.has(String(item.eventId)) && String(item.userId) !== ownerId);
+    database.eventChatMessages = (database.eventChatMessages || []).filter((message) => (
+      !ownedIds.has(String(message.eventId)) && String(message.authorUserId) !== ownerId
+    ));
+    database.eventChatReactions = (database.eventChatReactions || []).filter((reaction) => (
+      !ownedIds.has(String(reaction.eventId))
+      && String(reaction.userId) !== ownerId
+      && !authoredMessageIds.has(String(reaction.messageId))
+    ));
+    for (const state of database.eventChatStates || []) {
+      if (authoredMessageIds.has(String(state.pinnedMessageId))) state.pinnedMessageId = "";
+    }
+    database.eventChatStates = (database.eventChatStates || []).filter((state) => !ownedIds.has(String(state.eventId)));
     database.recapPromptDismissals = (database.recapPromptDismissals || []).filter((item) => !ownedIds.has(String(item.eventId)) && String(item.userId) !== ownerId);
     database.engagementActionIds = (database.engagementActionIds || []).filter((key) => {
       const separator = String(key).indexOf(":");
@@ -2597,6 +2733,8 @@ async function deleteStoredEventsForOwner(ownerUserId) {
   }
   const ownedRecords = await EventRecord.find({ ownerUserId }).select("eventId").lean().exec();
   const eventIds = ownedRecords.map((item) => item.eventId);
+  const authoredMessages = await EventChatMessage.find({ authorUserId: ownerId }).select("messageId").lean().exec();
+  const authoredMessageIds = authoredMessages.map((message) => String(message.messageId));
   const ownedEventDocuments = eventIds.length
     ? await EventRecord.find({ eventId: { $in: eventIds } }).select("_id").lean().exec()
     : [];
@@ -2620,6 +2758,19 @@ async function deleteStoredEventsForOwner(ownerUserId) {
       { userId: ownerId },
       ...(eventIds.length ? [{ eventId: { $in: eventIds } }] : [])
     ] }).exec(),
+    EventChatMessage.deleteMany({ $or: [
+      { authorUserId: ownerId },
+      ...(eventIds.length ? [{ eventId: { $in: eventIds } }] : [])
+    ] }).exec(),
+    EventChatReaction.deleteMany({ $or: [
+      { userId: ownerId },
+      ...(eventIds.length ? [{ eventId: { $in: eventIds } }] : []),
+      ...(authoredMessageIds.length ? [{ messageId: { $in: authoredMessageIds } }] : [])
+    ] }).exec(),
+    eventIds.length ? EventChatState.deleteMany({ eventId: { $in: eventIds } }).exec() : Promise.resolve(),
+    authoredMessageIds.length
+      ? EventChatState.updateMany({ pinnedMessageId: { $in: authoredMessageIds } }, { $set: { pinnedMessageId: "" } }).exec()
+      : Promise.resolve(),
     registrationFilters.length ? EventRegistration.deleteMany({ $or: registrationFilters }).exec() : Promise.resolve()
   ]);
 }
@@ -2639,6 +2790,7 @@ function normalizeUser(user) {
     },
     profile: {
       ...profile,
+      picture: typeof profile.picture === "string" && !profile.picture.startsWith("data:image/") ? profile.picture : "",
       hasCompletedTour: profile.hasCompletedTour === true,
       notificationPreferences: normalizeNotificationPreferences(profile.notificationPreferences),
       notificationPreferencesOnboardingComplete: profile.notificationPreferencesOnboardingComplete === true
@@ -3161,12 +3313,13 @@ const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo";
 
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
+app.set("etag", "weak");
 app.use(helmet({
   contentSecurityPolicy: false,
   crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" }
 }));
 if (process.env.NODE_ENV === "production") app.use(morgan("combined"));
-app.use(compression());
+app.use(compression({ threshold: 1024 }));
 app.use(cors({
   origin(origin, callback) {
     if (!origin || CORS_ORIGINS.includes(origin)) return callback(null, true);
@@ -3175,7 +3328,7 @@ app.use(cors({
     return callback(error);
   },
   methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-FUTApulse-OAuth-Request"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-FUTApulse-OAuth-Request", "If-None-Match", "If-Modified-Since", "Cache-Control"],
   credentials: true
 }));
 app.use(express.json({ limit: "4mb" }));
@@ -3249,6 +3402,7 @@ app.get("/api/health", (request, response) => {
 });
 
 app.get("/api/ready", (request, response) => {
+  response.set("Cache-Control", "no-store");
   const expectedSecret = process.env.CRON_SECRET_KEY || "";
   const providedSecret = request.get("x-cron-secret") || "";
   if (expectedSecret) {
@@ -3258,7 +3412,51 @@ app.get("/api/ready", (request, response) => {
       return response.status(401).json({ error: "Health check request is unauthorized." });
     }
   }
-  return response.status(200).json({ ok: true, timestamp: Date.now() });
+  return response.status(200).json({ ok: true });
+});
+
+app.post("/api/media/signature", async (request, response) => {
+  try {
+    const user = await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in before uploading media." });
+    const type = String(request.body?.type || "");
+    const eventId = typeof request.body?.eventId === "string" ? request.body.eventId.trim() : "";
+    if (!["event-banner", "event-recap", "profile-photo"].includes(type)) {
+      return response.status(400).json({ error: "Choose a supported image upload type." });
+    }
+    if (type === "event-recap") {
+      if (!/^[a-zA-Z0-9_-]{1,160}$/.test(eventId)) {
+        return response.status(400).json({ error: "The event identifier is invalid." });
+      }
+      if (!isMongoConnected()) {
+        return response.status(503).json({ error: "Recap uploads require the shared MongoDB database." });
+      }
+      const event = await findStoredEvent(eventId);
+      if (!event || !["Published", "Live"].includes(event.status)
+        || String(event.createdByUserId || "") !== String(user._id || user.id)) {
+        return response.status(403).json({ error: "Only the event organizer can upload recap photos." });
+      }
+      const eventEnd = eventEndDate(event);
+      if (!eventEnd || eventEnd.getTime() > Date.now()
+        || Date.now() - eventEnd.getTime() > 7 * 24 * 60 * 60_000) {
+        return response.status(409).json({ error: "Recap photos can be uploaded after the event ends and for up to seven days." });
+      }
+    }
+    if (!configureCloudinary()) {
+      return response.status(503).json({
+        error: `Cloudinary is not ready. Add the missing Render environment variable${getMissingCloudinaryVariables().length === 1 ? "" : "s"}: ${getMissingCloudinaryVariables().join(", ")}.`
+      });
+    }
+    const upload = getCloudinaryUploadConfiguration(type, user._id || user.id, eventId);
+    response.set("Cache-Control", "no-store");
+    return response.json(upload);
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Session is no longer valid." });
+    }
+    console.error("Direct media upload signature could not be issued.", error);
+    return response.status(500).json({ error: "Unable to prepare a secure image upload." });
+  }
 });
 
 app.use("/api", (request, response, next) => {
@@ -3269,10 +3467,12 @@ app.use("/api", (request, response, next) => {
 });
 
 app.get("/api/config/google", (request, response) => {
+  response.set("Cache-Control", "public, max-age=300, stale-while-revalidate=600");
   response.json({ configured: Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET), clientId: GOOGLE_CLIENT_ID || null });
 });
 
 app.get("/api/notifications/config", (request, response) => {
+  response.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
   const recapUploadMissingVariables = getMissingCloudinaryVariables();
   const vapidConfiguration = getVapidConfiguration();
   let fcmConfigured = false;
@@ -3793,6 +3993,17 @@ app.patch("/api/auth/profile", async (request, response) => {
     if (!profile) {
       return response.status(400).json({ error: "Complete all required profile fields before saving." });
     }
+    const submittedPicture = typeof profile.picture === "string" ? profile.picture.trim() : "";
+    if (submittedPicture.length > 2048 || submittedPicture.startsWith("data:image/")) {
+      return response.status(400).json({ error: "Profile photos must be uploaded to image storage before saving." });
+    }
+    if (submittedPicture) {
+      try {
+        if (new URL(submittedPicture).protocol !== "https:") throw new Error("not secure");
+      } catch {
+        return response.status(400).json({ error: "Profile photo URLs must use HTTPS." });
+      }
+    }
     const submittedName = typeof request.body?.username === "string"
       ? request.body.username.trim()
       : user.profile?.name || user.username;
@@ -3833,7 +4044,7 @@ app.patch("/api/auth/profile", async (request, response) => {
       department: profileWithUsername.department.trim(),
       level: profileWithUsername.level.trim(),
       role: "explorer",
-      picture: typeof profileWithUsername.picture === "string" ? profileWithUsername.picture : "",
+      picture: submittedPicture,
       communityGuidelinesAcceptedAt: user.profile?.communityGuidelinesAcceptedAt || null,
       notificationPreferences: normalizeNotificationPreferences(user.profile?.notificationPreferences),
       notificationPreferencesOnboardingComplete: user.profile?.notificationPreferencesOnboardingComplete === true,
@@ -4433,6 +4644,298 @@ app.post("/api/auth/google/password", async (request, response) => {
   }
 });
 
+function getEventChatWindow(event, userId = "", now = Date.now()) {
+  const endTime = eventEndDate(event)?.getTime() ?? NaN;
+  const organizerWindowEndsAt = endTime + EVENT_CHAT_RECAP_WINDOW_MS;
+  const isOrganizer = Boolean(userId && String(event.createdByUserId || "") === String(userId));
+  const isPublished = ["Published", "Live"].includes(event.status);
+  const isWithinWindow = Number.isFinite(endTime) && now < organizerWindowEndsAt;
+  const organizerOnly = Number.isFinite(endTime) && now >= endTime && isWithinWindow;
+  const canPost = isPublished && isWithinWindow && (now < endTime || isOrganizer);
+  return {
+    canPost,
+    isOrganizer,
+    organizerOnly,
+    readOnly: !isWithinWindow || !isPublished,
+    endsAt: Number.isFinite(endTime) ? new Date(endTime).toISOString() : null,
+    readOnlyAt: Number.isFinite(organizerWindowEndsAt) ? new Date(organizerWindowEndsAt).toISOString() : null
+  };
+}
+
+function encodeEventChatCursor(message) {
+  return Buffer.from(JSON.stringify({
+    createdAt: new Date(message.createdAt).toISOString(),
+    messageId: String(message.messageId)
+  })).toString("base64url");
+}
+
+function parseEventChatCursor(value) {
+  if (typeof value !== "string" || value.length > 512) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    const createdAt = new Date(parsed.createdAt);
+    if (!Number.isFinite(createdAt.getTime()) || typeof parsed.messageId !== "string" || !parsed.messageId) return null;
+    return { createdAt, messageId: parsed.messageId };
+  } catch {
+    return null;
+  }
+}
+
+function encodeRegistrationCursor(registration) {
+  return Buffer.from(JSON.stringify({
+    createdAt: new Date(registration.createdAt).toISOString(),
+    id: String(registration._id || registration.id)
+  })).toString("base64url");
+}
+
+function parseRegistrationCursor(value) {
+  if (typeof value !== "string" || value.length > 512) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    const createdAt = new Date(parsed.createdAt);
+    if (!Number.isFinite(createdAt.getTime()) || typeof parsed.id !== "string" || !parsed.id) return null;
+    return { createdAt, id: parsed.id };
+  } catch {
+    return null;
+  }
+}
+
+async function getEventChatSummaries(eventIds) {
+  const uniqueIds = [...new Set(eventIds.map(String).filter(Boolean))];
+  const summaries = new Map(uniqueIds.map((eventId) => [eventId, {
+    messageCount: 0,
+    preview: "",
+    isPinned: false,
+    updatedAt: null
+  }]));
+  if (!uniqueIds.length) return summaries;
+
+  if (isMongoConnected()) {
+    const [groups, states] = await Promise.all([
+      EventChatMessage.aggregate([
+        { $match: { eventId: { $in: uniqueIds }, deletedAt: null } },
+        { $sort: { createdAt: -1, messageId: -1 } },
+        { $group: { _id: "$eventId", messageCount: { $sum: 1 }, latest: { $first: "$$ROOT" } } }
+      ]).exec(),
+      EventChatState.find({ eventId: { $in: uniqueIds } }).select("eventId pinnedMessageId").lean().exec()
+    ]);
+    const latestByEvent = new Map(groups.map((group) => [String(group._id), group]));
+    const pinnedByEvent = new Map(states
+      .filter((state) => state.pinnedMessageId)
+      .map((state) => [String(state.eventId), String(state.pinnedMessageId)]));
+    const pinnedIds = [...pinnedByEvent.values()];
+    const pinnedMessages = pinnedIds.length
+      ? await EventChatMessage.find({ messageId: { $in: pinnedIds }, deletedAt: null }).select("eventId messageId content createdAt").lean().exec()
+      : [];
+    const pinnedMessageByEvent = new Map(pinnedMessages.map((message) => [String(message.eventId), message]));
+    for (const eventId of uniqueIds) {
+      const group = latestByEvent.get(eventId);
+      if (!group) continue;
+      const pinned = pinnedMessageByEvent.get(eventId);
+      const previewMessage = pinned || group.latest;
+      summaries.set(eventId, {
+        messageCount: group.messageCount,
+        preview: String(previewMessage.content || "").slice(0, 180),
+        isPinned: Boolean(pinned),
+        updatedAt: new Date(group.latest.createdAt).toISOString()
+      });
+    }
+    return summaries;
+  }
+
+  const database = readDatabase();
+  const messages = database.eventChatMessages || [];
+  const states = database.eventChatStates || [];
+  for (const eventId of uniqueIds) {
+    const eventMessages = messages
+      .filter((message) => String(message.eventId) === eventId && !message.deletedAt)
+      .sort((first, second) => new Date(second.createdAt).getTime() - new Date(first.createdAt).getTime()
+        || String(second.messageId).localeCompare(String(first.messageId)));
+    if (!eventMessages.length) continue;
+    const pinnedId = states.find((state) => String(state.eventId) === eventId)?.pinnedMessageId;
+    const pinned = eventMessages.find((message) => String(message.messageId) === String(pinnedId));
+    const previewMessage = pinned || eventMessages[0];
+    summaries.set(eventId, {
+      messageCount: eventMessages.length,
+      preview: String(previewMessage.content || "").slice(0, 180),
+      isPinned: Boolean(pinned),
+      updatedAt: eventMessages[0].createdAt
+    });
+  }
+  return summaries;
+}
+
+async function getEventChatReactionSummary(messageIds, viewerId) {
+  const reactionsByMessage = new Map(messageIds.map((id) => [String(id), new Map()]));
+  if (!messageIds.length) return reactionsByMessage;
+  let reactions;
+  if (isMongoConnected()) {
+    reactions = await EventChatReaction.find({ messageId: { $in: messageIds } })
+      .select("messageId userId emoji")
+      .lean()
+      .exec();
+  } else {
+    const ids = new Set(messageIds.map(String));
+    reactions = (readDatabase().eventChatReactions || [])
+      .filter((reaction) => ids.has(String(reaction.messageId)));
+  }
+  for (const reaction of reactions) {
+    const messageReactions = reactionsByMessage.get(String(reaction.messageId));
+    if (!messageReactions) continue;
+    const current = messageReactions.get(reaction.emoji) || { count: 0, selected: false };
+    current.count += 1;
+    current.selected ||= Boolean(viewerId && String(reaction.userId) === String(viewerId));
+    messageReactions.set(reaction.emoji, current);
+  }
+  return reactionsByMessage;
+}
+
+async function getEventChatAuthorProfiles(userIds) {
+  const uniqueIds = [...new Set(userIds.map(String).filter(Boolean))];
+  const profiles = new Map();
+  if (!uniqueIds.length) return profiles;
+  if (isMongoConnected()) {
+    const objectIds = uniqueIds.filter((id) => mongoose.isValidObjectId(id));
+    const users = objectIds.length
+      ? await User.find({ _id: { $in: objectIds } }).select("_id profile.faculty profile.picture").lean().exec()
+      : [];
+    for (const user of users) profiles.set(String(user._id), user.profile || {});
+    return profiles;
+  }
+  for (const user of readDatabase().users || []) {
+    if (uniqueIds.includes(String(user.id))) profiles.set(String(user.id), user.profile || {});
+  }
+  return profiles;
+}
+
+async function getEventChatState(eventId) {
+  if (isMongoConnected()) {
+    return await EventChatState.findOne({ eventId: String(eventId) }).select("pinnedMessageId").lean().exec()
+      || { pinnedMessageId: "" };
+  }
+  return (readDatabase().eventChatStates || []).find((state) => String(state.eventId) === String(eventId))
+    || { pinnedMessageId: "" };
+}
+
+async function getEventChatPage(event, viewerId, limit, cursor) {
+  const eventId = String(event.id);
+  let descendingMessages;
+  let hasMore;
+  if (isMongoConnected()) {
+    const filter = { eventId, deletedAt: null };
+    if (cursor) {
+      filter.$or = [
+        { createdAt: { $lt: cursor.createdAt } },
+        { createdAt: cursor.createdAt, messageId: { $lt: cursor.messageId } }
+      ];
+    }
+    const results = await EventChatMessage.find(filter)
+      .sort({ createdAt: -1, messageId: -1 })
+      .limit(limit + 1)
+      .lean()
+      .exec();
+    hasMore = results.length > limit;
+    descendingMessages = results.slice(0, limit);
+  } else {
+    const messages = (readDatabase().eventChatMessages || [])
+      .filter((message) => String(message.eventId) === eventId && !message.deletedAt)
+      .filter((message) => !cursor
+        || new Date(message.createdAt).getTime() < cursor.createdAt.getTime()
+        || new Date(message.createdAt).getTime() === cursor.createdAt.getTime()
+          && String(message.messageId).localeCompare(cursor.messageId) < 0)
+      .sort((first, second) => new Date(second.createdAt).getTime() - new Date(first.createdAt).getTime()
+        || String(second.messageId).localeCompare(String(first.messageId)));
+    hasMore = messages.length > limit;
+    descendingMessages = messages.slice(0, limit);
+  }
+
+  const state = await getEventChatState(eventId);
+  const pinnedMessage = state.pinnedMessageId
+    ? isMongoConnected()
+      ? await EventChatMessage.findOne({
+        eventId,
+        messageId: String(state.pinnedMessageId),
+        deletedAt: null
+      }).lean().exec()
+      : (readDatabase().eventChatMessages || []).find((message) => String(message.eventId) === eventId
+        && String(message.messageId) === String(state.pinnedMessageId) && !message.deletedAt) || null
+    : null;
+  const messagesForPresentation = [...descendingMessages];
+  if (pinnedMessage && !messagesForPresentation.some((message) => String(message.messageId) === String(pinnedMessage.messageId))) {
+    messagesForPresentation.push(pinnedMessage);
+  }
+  const [profiles, reactions] = await Promise.all([
+    getEventChatAuthorProfiles(messagesForPresentation.map((message) => message.authorUserId)),
+    getEventChatReactionSummary(descendingMessages.map((message) => String(message.messageId)), viewerId)
+  ]);
+  const toMessage = (message) => {
+    const authorId = String(message.authorUserId || "");
+    const profile = profiles.get(authorId) || {};
+    const isOrganizer = authorId === String(event.createdByUserId || "");
+    const emojiSummary = reactions.get(String(message.messageId)) || new Map();
+    return {
+      id: String(message.messageId),
+      clientMessageId: message.clientMessageId ? String(message.clientMessageId) : undefined,
+      content: String(message.content || ""),
+      createdAt: new Date(message.createdAt).toISOString(),
+      author: {
+        faculty: String(profile.faculty || "").trim().toUpperCase(),
+        picture: typeof profile.picture === "string" && !profile.picture.startsWith("data:image/") ? profile.picture : "",
+        isOrganizer,
+        isMine: Boolean(viewerId && authorId === String(viewerId))
+      },
+      isPinned: String(message.messageId) === String(state.pinnedMessageId || ""),
+      reactions: [...emojiSummary.entries()]
+        .map(([emoji, details]) => ({ emoji, count: details.count, selected: details.selected }))
+        .sort((first, second) => EVENT_CHAT_REACTIONS.indexOf(first.emoji) - EVENT_CHAT_REACTIONS.indexOf(second.emoji))
+    };
+  };
+  const chronologicalMessages = [...descendingMessages].reverse().map(toMessage);
+  const pinnedDto = pinnedMessage ? toMessage(pinnedMessage) : null;
+  const oldestMessage = descendingMessages[descendingMessages.length - 1];
+  return {
+    messages: chronologicalMessages,
+    pinnedMessage: pinnedDto,
+    hasMore,
+    nextCursor: hasMore && oldestMessage ? encodeEventChatCursor(oldestMessage) : null
+  };
+}
+
+function publishEventChatUpdate(eventId) {
+  realtimeServer?.to(`event-chat:${String(eventId)}`).emit("event-chat:updated");
+}
+
+function publishEventChatMessage(eventId, message) {
+  realtimeServer?.to(`event-chat:${String(eventId)}`).emit("new_comment", {
+    eventId: String(eventId),
+    message: {
+      id: String(message.id),
+      clientMessageId: message.clientMessageId || "",
+      text: String(message.content || ""),
+      faculty: String(message.author?.faculty || ""),
+      picture: typeof message.author?.picture === "string" && !message.author.picture.startsWith("data:image/")
+        ? message.author.picture
+        : "",
+      isOrganizer: Boolean(message.author?.isOrganizer),
+      createdAt: message.createdAt
+    }
+  });
+}
+
+function publishEventChatSummary(eventId, summary) {
+  realtimeServer?.to(`event-chat:${String(eventId)}`)
+    .to(`event-chat-watch:${String(eventId)}`)
+    .emit("event-chat:summary", { eventId: String(eventId), summary });
+}
+
+function publishEventChatReaction(eventId, messageId, reactions) {
+  realtimeServer?.to(`event-chat:${String(eventId)}`).emit("event-chat:reaction", {
+    eventId: String(eventId),
+    messageId: String(messageId),
+    reactions
+  });
+}
+
 app.get("/api/events", async (request, response) => {
   try {
     const authorization = request.get("authorization") || "";
@@ -4456,7 +4959,7 @@ app.get("/api/events", async (request, response) => {
       limit: Number(rawLimit),
       cursor,
       category: category ? String(category) : ""
-    });
+    }, true);
     const storedEvents = page.events;
     let events = storedEvents.filter((event) => isEventVisibleToFeed(event, viewerId));
     if (category && category !== "all") events = events.filter((event) => event.category === category);
@@ -4465,17 +4968,53 @@ app.get("/api/events", async (request, response) => {
     events = await decorateEventsWithCurrentOrganizers(events, database);
     events = await decorateOwnerEventViews(events, viewerId);
     events = await decorateOwnerRecapDismissals(events, viewerId);
-    return response.json({
-      events: events.map((event) => toPublicEvent(event, viewerId)),
+    const chatSummaries = await getEventChatSummaries(events.map((event) => String(event.id)));
+    const payload = {
+      events: events.map((event) => ({
+        ...toPublicFeedEvent(event, viewerId),
+        discussionSummary: chatSummaries.get(String(event.id))
+      })),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore
-    });
+    };
+    if (sendConditionallyCachedJson(request, response, payload, "private, max-age=0, must-revalidate")) return;
+    return response.json(payload);
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
       return response.status(401).json({ error: "Session is no longer valid." });
     }
     console.error("Event list request failed.", error);
     return response.status(500).json({ error: "Unable to load campus events." });
+  }
+});
+
+app.get("/api/events/:eventId/registration-form", async (request, response) => {
+  try {
+    const user = await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in to view this registration form." });
+    const event = await findStoredEvent(request.params.eventId);
+    const userId = String(user._id || user.id);
+    const isOwner = event && String(event.createdByUserId || "") === userId;
+    if (!event || !registrationIsRequired(event)
+      || (!isOwner && !isWithinEventDisplayWindow(event))) {
+      return response.status(404).json({ error: "This event registration form is no longer available." });
+    }
+    response.set("Cache-Control", "private, no-store");
+    return response.json({
+      event: {
+        id: String(event.id),
+        title: String(event.title || ""),
+        category: String(event.category || ""),
+        banner: typeof event.banner === "string" && !event.banner.startsWith("data:image/") ? event.banner : "",
+        registrationFields: Array.isArray(event.registrationFields) ? event.registrationFields : []
+      }
+    });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Session is no longer valid." });
+    }
+    console.error("Event registration form request failed.", error);
+    return response.status(500).json({ error: "Unable to load this registration form." });
   }
 });
 
@@ -4514,6 +5053,357 @@ app.post("/api/events/:eventId/views", async (request, response) => {
     }
     console.error("Event view could not be recorded.", error);
     return response.status(500).json({ error: "Unable to record this event view." });
+  }
+});
+
+app.get("/api/events/:eventId/chat/summary", async (request, response) => {
+  try {
+    const event = await findStoredEvent(request.params.eventId);
+    if (!event || !["Published", "Live"].includes(event.status)) {
+      return response.status(404).json({ error: "This event discussion is unavailable." });
+    }
+    const summaries = await getEventChatSummaries([String(event.id)]);
+    response.set("Cache-Control", "private, max-age=0, must-revalidate");
+    response.vary("Authorization");
+    return response.json({ summary: summaries.get(String(event.id)) });
+  } catch (error) {
+    console.error("Event chat summary could not be loaded.", error);
+    return response.status(500).json({ error: "Unable to load the event discussion summary." });
+  }
+});
+
+app.get("/api/events/:eventId/chat", async (request, response) => {
+  try {
+    const authorization = request.get("authorization") || "";
+    const user = authorization.startsWith("Bearer ") ? await getAuthenticatedUser(request) : null;
+    if (authorization.startsWith("Bearer ") && !user) return response.status(401).json({ error: "Session is no longer valid." });
+    const event = await findStoredEvent(request.params.eventId);
+    if (!event || !["Published", "Live"].includes(event.status)) {
+      return response.status(404).json({ error: "This event discussion is unavailable." });
+    }
+    const limitValue = request.query.limit === undefined ? "40" : String(request.query.limit);
+    if (!/^\d{1,2}$/.test(limitValue) || Number(limitValue) < 1 || Number(limitValue) > 40) {
+      return response.status(400).json({ error: "Chat page size must be a whole number between 1 and 40." });
+    }
+    const cursor = request.query.before === undefined ? null : parseEventChatCursor(String(request.query.before));
+    if (request.query.before !== undefined && !cursor) {
+      return response.status(400).json({ error: "The chat history cursor is invalid. Refresh the discussion and try again." });
+    }
+    const userId = user ? String(user._id || user.id) : "";
+    const [page, summaries] = await Promise.all([
+      getEventChatPage(event, userId, Number(limitValue), cursor),
+      getEventChatSummaries([String(event.id)])
+    ]);
+    response.set("Cache-Control", "no-store");
+    return response.json({
+      ...page,
+      summary: summaries.get(String(event.id)),
+      chatWindow: getEventChatWindow(event, userId)
+    });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Session is no longer valid." });
+    }
+    console.error("Event chat history could not be loaded.", error);
+    return response.status(500).json({ error: "Unable to load this event discussion." });
+  }
+});
+
+app.post("/api/events/:eventId/chat", eventInteractionRateLimit, async (request, response) => {
+  try {
+    const user = request.rateLimitUser || await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in to join this discussion." });
+    const event = await findStoredEvent(request.params.eventId);
+    if (!event || !["Published", "Live"].includes(event.status)) {
+      return response.status(404).json({ error: "This event discussion is unavailable." });
+    }
+    const userId = String(user._id || user.id);
+    const chatWindow = getEventChatWindow(event, userId);
+    const body = request.body || {};
+    const content = typeof body.content === "string" ? body.content.trim() : "";
+    if (!content || content.length > 1000) {
+      return response.status(400).json({ error: "Write a message between 1 and 1,000 characters." });
+    }
+    const clientMessageId = typeof body.clientMessageId === "string" ? body.clientMessageId.trim() : "";
+    if (body.clientMessageId !== undefined
+      && (typeof body.clientMessageId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(clientMessageId))) {
+      return response.status(400).json({ error: "The message retry identifier is invalid." });
+    }
+    let message = clientMessageId
+      ? isMongoConnected()
+        ? await EventChatMessage.findOne({ eventId: String(event.id), authorUserId: userId, clientMessageId }).lean().exec()
+        : (readDatabase().eventChatMessages || []).find((item) => String(item.eventId) === String(event.id)
+          && String(item.authorUserId) === userId && item.clientMessageId === clientMessageId) || null
+      : null;
+    if (message && String(message.content) !== content) {
+      return response.status(409).json({ error: "This message retry identifier was already used for different content." });
+    }
+    if (!message && !chatWindow.canPost) {
+      return response.status(409).json({
+        code: "CHAT_READ_ONLY",
+        error: chatWindow.organizerOnly
+          ? "Only the event organizer can post during the 30-minute recap window."
+          : "This event discussion is now read-only.",
+        chatWindow
+      });
+    }
+    let isDuplicate = Boolean(message);
+    if (!message) {
+      message = {
+        messageId: crypto.randomUUID(),
+        eventId: String(event.id),
+        authorUserId: userId,
+        ...(clientMessageId ? { clientMessageId } : {}),
+        content,
+        createdAt: new Date()
+      };
+      if (isMongoConnected()) {
+        try {
+          await EventChatMessage.create(message);
+        } catch (error) {
+          if (error.code !== 11000 || !clientMessageId) throw error;
+          message = await EventChatMessage.findOne({
+            eventId: String(event.id),
+            authorUserId: userId,
+            clientMessageId
+          }).lean().exec();
+          if (!message) throw error;
+          if (String(message.content) !== content) {
+            return response.status(409).json({ error: "This message retry identifier was already used for different content." });
+          }
+          isDuplicate = true;
+        }
+      } else {
+        const database = readDatabase();
+        database.eventChatMessages = Array.isArray(database.eventChatMessages) ? database.eventChatMessages : [];
+        database.eventChatMessages.push({ ...message, createdAt: message.createdAt.toISOString() });
+        writeDatabase(database);
+      }
+    }
+    const [page, summaries] = await Promise.all([
+      getEventChatPage(event, userId, 40, null),
+      getEventChatSummaries([String(event.id)])
+    ]);
+    const messageDto = page.messages.find((item) => item.id === String(message.messageId));
+    if (!messageDto) throw new Error("The new event chat message could not be reloaded.");
+    if (!isDuplicate) {
+      publishEventChatMessage(event.id, messageDto);
+      publishEventChatSummary(event.id, summaries.get(String(event.id)));
+    }
+    return response.status(isDuplicate ? 200 : 201).json({
+      messageId: String(message.messageId),
+      message: messageDto,
+      summary: summaries.get(String(event.id)),
+      chatWindow: getEventChatWindow(event, userId)
+    });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
+    }
+    console.error("Event chat message could not be sent.", error);
+    return response.status(500).json({ error: "Unable to send your message right now." });
+  }
+});
+
+app.post("/api/events/:eventId/chat/:messageId/reactions", eventInteractionRateLimit, async (request, response) => {
+  try {
+    const user = request.rateLimitUser || await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in to react to messages." });
+    const event = await findStoredEvent(request.params.eventId);
+    if (!event || !["Published", "Live"].includes(event.status)) {
+      return response.status(404).json({ error: "This event discussion is unavailable." });
+    }
+    const userId = String(user._id || user.id);
+    const chatWindow = getEventChatWindow(event, userId);
+    if (!chatWindow.canPost) {
+      return response.status(409).json({ code: "CHAT_READ_ONLY", error: "Reactions are closed for this discussion.", chatWindow });
+    }
+    const messageId = String(request.params.messageId);
+    const message = isMongoConnected()
+      ? await EventChatMessage.findOne({ eventId: String(event.id), messageId, deletedAt: null }).select("messageId").lean().exec()
+      : (readDatabase().eventChatMessages || []).find((item) => String(item.eventId) === String(event.id)
+        && String(item.messageId) === messageId && !item.deletedAt);
+    if (!message) return response.status(404).json({ error: "This message is no longer available." });
+    const emoji = request.body?.emoji;
+    if (!EVENT_CHAT_REACTIONS.includes(emoji)) {
+      return response.status(400).json({ error: "Choose one of the four available reactions." });
+    }
+    let active = true;
+    if (isMongoConnected()) {
+      const existing = await EventChatReaction.findOne({ messageId, userId }).select("emoji").lean().exec();
+      if (existing?.emoji === emoji) {
+        await EventChatReaction.deleteOne({ messageId, userId }).exec();
+        active = false;
+      } else if (existing) {
+        await EventChatReaction.updateOne({ messageId, userId }, { $set: { emoji } }).exec();
+      } else {
+        try {
+          await EventChatReaction.create({ eventId: String(event.id), messageId, userId, emoji });
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          await EventChatReaction.updateOne({ messageId, userId }, { $set: { emoji } }).exec();
+        }
+      }
+    } else {
+      const database = readDatabase();
+      database.eventChatReactions = Array.isArray(database.eventChatReactions) ? database.eventChatReactions : [];
+      const index = database.eventChatReactions.findIndex((item) => String(item.messageId) === messageId && String(item.userId) === userId);
+      if (index >= 0 && database.eventChatReactions[index].emoji === emoji) {
+        database.eventChatReactions.splice(index, 1);
+        active = false;
+      } else if (index >= 0) {
+        database.eventChatReactions[index].emoji = emoji;
+        database.eventChatReactions[index].updatedAt = new Date().toISOString();
+      } else {
+        database.eventChatReactions.push({
+          eventId: String(event.id),
+          messageId,
+          userId,
+          emoji,
+          createdAt: new Date().toISOString()
+        });
+      }
+      writeDatabase(database);
+    }
+    const reactionGroups = await getEventChatReactionSummary([messageId], "");
+    const reactions = [...(reactionGroups.get(messageId) || new Map())]
+      .map(([reactionEmoji, summary]) => ({ emoji: reactionEmoji, count: summary.count }));
+    publishEventChatReaction(event.id, messageId, reactions);
+    return response.json({ messageId, emoji: active ? emoji : "", active });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
+    }
+    console.error("Event chat reaction could not be saved.", error);
+    return response.status(500).json({ error: "Unable to update the reaction right now." });
+  }
+});
+
+app.patch("/api/events/:eventId/chat/:messageId/pin", eventInteractionRateLimit, async (request, response) => {
+  try {
+    const user = request.rateLimitUser || await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in as the event organizer to pin messages." });
+    const event = await findStoredEvent(request.params.eventId);
+    const userId = String(user._id || user.id);
+    if (!event || !["Published", "Live"].includes(event.status)
+      || String(event.createdByUserId || "") !== userId) {
+      return response.status(403).json({ error: "Only this event's organizer can pin or unpin messages." });
+    }
+    const messageId = String(request.params.messageId);
+    const message = isMongoConnected()
+      ? await EventChatMessage.findOne({ eventId: String(event.id), messageId, deletedAt: null }).select("messageId").lean().exec()
+      : (readDatabase().eventChatMessages || []).find((item) => String(item.eventId) === String(event.id)
+        && String(item.messageId) === messageId && !item.deletedAt);
+    if (!message) return response.status(404).json({ error: "This message is no longer available." });
+    const shouldPin = request.body?.pinned === true;
+    if (isMongoConnected()) {
+      if (shouldPin) {
+        try {
+          await EventChatState.updateOne(
+            { eventId: String(event.id) },
+            { $set: { pinnedMessageId: messageId } },
+            { upsert: true }
+          ).exec();
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          await EventChatState.updateOne(
+            { eventId: String(event.id) },
+            { $set: { pinnedMessageId: messageId } }
+          ).exec();
+        }
+      } else {
+        await EventChatState.updateOne(
+          { eventId: String(event.id), pinnedMessageId: messageId },
+          { $set: { pinnedMessageId: "" } }
+        ).exec();
+      }
+    } else {
+      const database = readDatabase();
+      database.eventChatStates = Array.isArray(database.eventChatStates) ? database.eventChatStates : [];
+      const state = database.eventChatStates.find((item) => String(item.eventId) === String(event.id));
+      if (state) {
+        if (shouldPin || String(state.pinnedMessageId) === messageId) state.pinnedMessageId = shouldPin ? messageId : "";
+      } else if (shouldPin) {
+        database.eventChatStates.push({ eventId: String(event.id), pinnedMessageId: messageId });
+      }
+      writeDatabase(database);
+    }
+    const summaries = await getEventChatSummaries([String(event.id)]);
+    const page = await getEventChatPage(event, "", 1, null);
+    const preview = page.pinnedMessage ? {
+      id: page.pinnedMessage.id,
+      content: page.pinnedMessage.content,
+      createdAt: page.pinnedMessage.createdAt,
+      author: {
+        faculty: page.pinnedMessage.author.faculty,
+        picture: page.pinnedMessage.author.picture,
+        isOrganizer: page.pinnedMessage.author.isOrganizer
+      }
+    } : null;
+    realtimeServer?.to(`event-chat:${String(event.id)}`).emit("event-chat:pinned", {
+      eventId: String(event.id),
+      messageId,
+      pinned: shouldPin,
+      message: shouldPin ? preview : null
+    });
+    publishEventChatSummary(event.id, summaries.get(String(event.id)));
+    return response.json({ messageId, pinned: shouldPin, summary: summaries.get(String(event.id)) });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
+    }
+    console.error("Event chat message pin could not be updated.", error);
+    return response.status(500).json({ error: "Unable to update the pinned message." });
+  }
+});
+
+app.delete("/api/events/:eventId/chat/:messageId", eventInteractionRateLimit, async (request, response) => {
+  try {
+    const user = request.rateLimitUser || await getAuthenticatedUser(request);
+    if (!user) return response.status(401).json({ error: "Sign in as the event organizer to moderate messages." });
+    const event = await findStoredEvent(request.params.eventId);
+    const userId = String(user._id || user.id);
+    if (!event || !["Published", "Live"].includes(event.status)
+      || String(event.createdByUserId || "") !== userId) {
+      return response.status(403).json({ error: "Only this event's organizer can delete messages." });
+    }
+    const messageId = String(request.params.messageId);
+    if (isMongoConnected()) {
+      const result = await EventChatMessage.deleteOne({ eventId: String(event.id), messageId }).exec();
+      if (!result.deletedCount) return response.status(404).json({ error: "This message is no longer available." });
+      await Promise.all([
+        EventChatReaction.deleteMany({ eventId: String(event.id), messageId }).exec(),
+        EventChatState.updateOne(
+          { eventId: String(event.id), pinnedMessageId: messageId },
+          { $set: { pinnedMessageId: "" } }
+        ).exec()
+      ]);
+    } else {
+      const database = readDatabase();
+      database.eventChatMessages = Array.isArray(database.eventChatMessages) ? database.eventChatMessages : [];
+      const index = database.eventChatMessages.findIndex((item) => String(item.eventId) === String(event.id)
+        && String(item.messageId) === messageId);
+      if (index < 0) return response.status(404).json({ error: "This message is no longer available." });
+      database.eventChatMessages.splice(index, 1);
+      database.eventChatReactions = (database.eventChatReactions || [])
+        .filter((item) => String(item.messageId) !== messageId);
+      const state = (database.eventChatStates || []).find((item) => String(item.eventId) === String(event.id));
+      if (state && String(state.pinnedMessageId) === messageId) state.pinnedMessageId = "";
+      writeDatabase(database);
+    }
+    realtimeServer?.to(`event-chat:${String(event.id)}`).emit("event-chat:deleted", {
+      eventId: String(event.id),
+      messageId
+    });
+    const summaries = await getEventChatSummaries([String(event.id)]);
+    publishEventChatSummary(event.id, summaries.get(String(event.id)));
+    return response.json({ deleted: true, summary: summaries.get(String(event.id)) });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
+    }
+    console.error("Event chat message could not be deleted.", error);
+    return response.status(500).json({ error: "Unable to delete this message right now." });
   }
 });
 
@@ -4565,7 +5455,7 @@ app.get("/api/events/engagement", async (request, response) => {
     const user = authorization.startsWith("Bearer ") ? await getAuthenticatedUser(request) : null;
     if (authorization.startsWith("Bearer ") && !user) return response.status(401).json({ error: "Session is no longer valid." });
     const viewerId = user ? String(user._id || user.id) : "";
-    const events = await listStoredEvents(viewerId, true);
+    const events = await listStoredEvents(viewerId, true, null, true);
     const eligibleEvents = events
       .filter((event) => (["Published", "Live"].includes(event.status) && isWithinEventDisplayWindow(event))
         || (viewerId && String(event.createdByUserId || "") === viewerId
@@ -4948,7 +5838,7 @@ app.get("/api/events/hot", async (request, response) => {
     throw error;
   }
   const database = isMongoConnected() ? { users: [], events: [] } : readDatabase();
-  const storedEvents = await listStoredEvents(viewerId, true);
+  const storedEvents = await listStoredEvents(viewerId, true, null, true);
   const hotEligibleUserCount = await getHotEligibleUserCount(database);
   const events = storedEvents
     .filter((event) => {
@@ -4961,7 +5851,17 @@ app.get("/api/events/hot", async (request, response) => {
       || Number(second.rsvpCount ?? second.turnoutCount) - Number(first.rsvpCount ?? first.turnoutCount)
       || (eventStartDate(first)?.getTime() || 0) - (eventStartDate(second)?.getTime() || 0));
   return decorateEventsWithCurrentOrganizers(events, database)
-    .then((updatedEvents) => response.json({ events: updatedEvents.map((event) => toPublicEvent(event, viewerId)) }))
+    .then(async (updatedEvents) => {
+      const chatSummaries = await getEventChatSummaries(updatedEvents.map((event) => String(event.id)));
+      const payload = {
+        events: updatedEvents.map((event) => ({
+          ...toPublicFeedEvent(event, viewerId),
+          discussionSummary: chatSummaries.get(String(event.id))
+        }))
+      };
+      if (sendConditionallyCachedJson(request, response, payload, "private, max-age=0, must-revalidate")) return;
+      return response.json(payload);
+    })
     .catch((error) => {
       console.error("Trending event organizer details could not be loaded.", error);
       return response.status(500).json({ error: "Unable to load trending events." });
@@ -5021,6 +5921,11 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
       expectedRevision = isValidEventRevision(existing.revision) ? existing.revision : 1;
     }
     const now = new Date().toISOString();
+    const requestedRegistration = payload.requiresRegistration !== undefined
+      ? payload.requiresRegistration
+      : payload.requiresCustomRegistration !== undefined
+        ? payload.requiresCustomRegistration
+        : existing?.requiresRegistration ?? existing?.requiresCustomRegistration ?? false;
     let event = {
       ...(existing || {}),
       ...eventPayload,
@@ -5034,9 +5939,8 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
       infoUrl: typeof payload.infoUrl === "string" ? payload.infoUrl.trim() : "",
       turnoutCount: existing ? Number(existing.turnoutCount) || 0 : 0,
       turnoutBreakdown: existing && Array.isArray(existing.turnoutBreakdown) ? existing.turnoutBreakdown : [],
-      requiresCustomRegistration: payload.requiresCustomRegistration === undefined
-        ? existing?.requiresCustomRegistration ?? false
-        : payload.requiresCustomRegistration,
+      requiresRegistration: requestedRegistration,
+      requiresCustomRegistration: requestedRegistration,
       registrationFields: payload.registrationFields === undefined
         ? existing?.registrationFields ?? []
         : payload.registrationFields,
@@ -5070,13 +5974,19 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
           matches: advisoryMatches
         });
       }
-      event = await externalizeEventBanners(event);
+      event = await externalizeEventBanners(event, ownerUserId, [
+        existing?.banner,
+        ...(Array.isArray(existing?.bannerImages) ? existing.bannerImages : [])
+      ].filter(Boolean));
       await storeEvent(event, [
         createNotificationOutboxIntent("new-event", event, { version: event.updatedAt })
       ], existing ? { expectedRevision } : {});
       return response.status(201).json({ event: toPublicEvent(event), similarEvents: advisoryMatches.map(({ event: match, score }) => ({ event: toPublicEvent(match), score })) });
     }
-    event = await externalizeEventBanners(event);
+    event = await externalizeEventBanners(event, ownerUserId, [
+      existing?.banner,
+      ...(Array.isArray(existing?.bannerImages) ? existing.bannerImages : [])
+    ].filter(Boolean));
     await storeEvent(event, [], existing ? { expectedRevision } : {});
     void cancelEventEndedRecapPrompts(event.id).catch((error) => console.error("Event-end recap notification could not be cancelled.", error));
     return response.status(201).json({ event: toPublicEvent(event), similarEvents: [] });
@@ -5087,12 +5997,7 @@ app.post("/api/events", eventMutationRateLimit, async (request, response) => {
     if (error.code === "EVENT_VERSION_CONFLICT") {
       return response.status(409).json({ code: error.code, error: error.message });
     }
-    if (error.code === "EVENT_BANNER_STORAGE_UNAVAILABLE") {
-      return response.status(503).json({ error: error.message });
-    }
-    if (error.code === "EVENT_BANNER_UPLOAD_FAILED") {
-      return response.status(502).json({ error: eventBannerUploadErrorMessage(error) });
-    }
+    if (error.code === "EVENT_BANNER_DIRECT_UPLOAD_REQUIRED") return response.status(400).json({ error: error.message });
     console.error("Event creation failed.", error);
     return response.status(500).json({ error: "Unable to publish this event right now." });
   }
@@ -5145,6 +6050,14 @@ const updateEventHandler = async (request, response) => {
       infoUrl: typeof changes.infoUrl === "string" ? changes.infoUrl.trim() : current.infoUrl || "",
       updatedAt: new Date().toISOString()
     };
+    if (Object.prototype.hasOwnProperty.call(body, "requiresRegistration")
+      || Object.prototype.hasOwnProperty.call(body, "requiresCustomRegistration")) {
+      const requestedRegistration = Object.prototype.hasOwnProperty.call(body, "requiresRegistration")
+        ? body.requiresRegistration
+        : body.requiresCustomRegistration;
+      updated.requiresRegistration = requestedRegistration;
+      updated.requiresCustomRegistration = requestedRegistration;
+    }
     const registrationConfiguration = validateRegistrationConfiguration(updated);
     if (registrationConfiguration.error) return response.status(400).json({ error: registrationConfiguration.error });
     Object.assign(updated, registrationConfiguration.value);
@@ -5174,7 +6087,10 @@ const updateEventHandler = async (request, response) => {
           matches: advisoryMatches
         });
       }
-      updated = await externalizeEventBanners(updated);
+      updated = await externalizeEventBanners(updated, user._id || user.id, [
+        current.banner,
+        ...(Array.isArray(current.bannerImages) ? current.bannerImages : [])
+      ].filter(Boolean));
       const becamePublished = !["Published", "Live"].includes(current.status)
         && ["Published", "Live"].includes(updated.status);
       const criticalUpdate = ["Published", "Live"].includes(current.status)
@@ -5193,7 +6109,10 @@ const updateEventHandler = async (request, response) => {
       await storeEvent(updated, notificationIntents, { expectedRevision });
       return response.json({ event: toPublicEvent(updated), similarEvents: advisoryMatches.map(({ event: match, score }) => ({ event: toPublicEvent(match), score })) });
     }
-    updated = await externalizeEventBanners(updated);
+    updated = await externalizeEventBanners(updated, user._id || user.id, [
+      current.banner,
+      ...(Array.isArray(current.bannerImages) ? current.bannerImages : [])
+    ].filter(Boolean));
     await storeEvent(updated, [], { expectedRevision });
     void cancelEventEndedRecapPrompts(updated.id).catch((error) => console.error("Event-end recap notification could not be cancelled.", error));
     return response.json({ event: toPublicEvent(updated), similarEvents: [] });
@@ -5204,12 +6123,7 @@ const updateEventHandler = async (request, response) => {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
       return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
     }
-    if (error.code === "EVENT_BANNER_STORAGE_UNAVAILABLE") {
-      return response.status(503).json({ error: error.message });
-    }
-    if (error.code === "EVENT_BANNER_UPLOAD_FAILED") {
-      return response.status(502).json({ error: eventBannerUploadErrorMessage(error) });
-    }
+    if (error.code === "EVENT_BANNER_DIRECT_UPLOAD_REQUIRED") return response.status(400).json({ error: error.message });
     console.error("Event update failed.", error);
     return response.status(500).json({ error: "Unable to update this event right now." });
   }
@@ -5229,7 +6143,15 @@ app.post("/api/events/:eventId/end", eventMutationRateLimit, async (request, res
     if (!["Published", "Live"].includes(event.status)) {
       return response.status(409).json({ error: "Only a published event can be ended." });
     }
-    if (event.manuallyEndedAt || (eventEndDate(event)?.getTime() ?? NaN) <= Date.now()) {
+    const now = new Date();
+    const startsAt = eventStartDate(event)?.getTime() ?? NaN;
+    if (!Number.isFinite(startsAt) || startsAt > now.getTime()) {
+      return response.status(409).json({
+        code: "EVENT_NOT_LIVE",
+        error: "Upcoming events cannot be ended early. Cancel the event instead."
+      });
+    }
+    if (event.manuallyEndedAt || (eventEndDate(event)?.getTime() ?? NaN) <= now.getTime()) {
       return response.status(409).json({ error: "This event has already ended." });
     }
     const expectedRevision = request.body?.expectedRevision;
@@ -5239,7 +6161,6 @@ app.post("/api/events/:eventId/end", eventMutationRateLimit, async (request, res
         error: "Reload the latest event before ending it."
       });
     }
-    const now = new Date();
     const updated = {
       ...event,
       manuallyEndedAt: now.toISOString(),
@@ -5248,6 +6169,7 @@ app.post("/api/events/:eventId/end", eventMutationRateLimit, async (request, res
     await storeEvent(updated, [
       createNotificationOutboxIntent("event-state-changed", updated, { version: updated.updatedAt })
     ], { expectedRevision });
+    publishEventChatUpdate(updated.id);
     let reminderWarning = "";
     if (isMongoConnected()) {
       try {
@@ -5386,27 +6308,11 @@ app.post("/api/events/:eventId/announcements", eventMutationRateLimit, async (re
   }
 });
 
-app.post("/api/events/:eventId/recap-photos", recapUploadRateLimit, (request, response, next) => {
-  recapImageUpload.array("photos", 5)(request, response, (error) => {
-    if (error) {
-      const message = error.code === "LIMIT_FILE_SIZE"
-        ? "Each recap photo must be 5 MB or smaller."
-        : error.message || "Unable to process recap photos.";
-      return response.status(400).json({ error: message });
-    }
-    return next();
-  });
-}, async (request, response) => {
-  const uploadedAssets = [];
+app.post("/api/events/:eventId/recap-photos", recapUploadRateLimit, async (request, response) => {
   try {
     const user = request.rateLimitUser || await getAuthenticatedUser(request);
     if (!user) return response.status(401).json({ error: "Sign in before uploading event recap photos." });
     if (!isMongoConnected()) return response.status(503).json({ error: "Recap uploads require the shared MongoDB database." });
-    if (!configureCloudinary()) {
-      return response.status(503).json({
-        error: `Cloudinary is not ready. Add the missing Render environment variable${getMissingCloudinaryVariables().length === 1 ? "" : "s"}: ${getMissingCloudinaryVariables().join(", ")}.`
-      });
-    }
     const event = await findStoredEvent(request.params.eventId);
     if (!event || !["Published", "Live"].includes(event.status)) return response.status(404).json({ error: "This event cannot accept recap photos." });
     if (String(event.createdByUserId || "") !== String(user._id || user.id)) {
@@ -5417,33 +6323,37 @@ app.post("/api/events/:eventId/recap-photos", recapUploadRateLimit, (request, re
       || Date.now() - eventEnd.getTime() > 7 * 24 * 60 * 60_000) {
       return response.status(409).json({ error: "Recap photos can be uploaded after the event ends and for up to seven days." });
     }
-    const files = Array.isArray(request.files) ? request.files : [];
-    if (!files.length) return response.status(400).json({ error: "Choose at least one JPEG or WebP photo." });
+    const photos = Array.isArray(request.body?.photos) ? request.body.photos : [];
+    if (!photos.length || photos.length > 5) {
+      return response.status(400).json({ error: "Choose between one and five compressed recap photos." });
+    }
     const currentPhotos = Array.isArray(event.recapPhotos) ? event.recapPhotos : [];
-    if (currentPhotos.length + files.length > 5) return response.status(400).json({ error: "An event recap can contain at most five photos." });
-    for (const file of files) {
-      const isJpeg = file.buffer.length >= 3 && file.buffer[0] === 0xff && file.buffer[1] === 0xd8 && file.buffer[2] === 0xff;
-      const isWebp = file.buffer.length >= 12
-        && file.buffer.toString("ascii", 0, 4) === "RIFF"
-        && file.buffer.toString("ascii", 8, 12) === "WEBP";
-      const isPng = file.buffer.length >= 8
-        && file.buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-      if (!isJpeg && !isPng && !isWebp) return response.status(400).json({ error: "A recap photo does not match its declared JPEG, PNG, or WebP format." });
-      const uploaded = await uploadRecapImage(file.buffer, event.id);
-      uploadedAssets.push(uploaded);
+    if (currentPhotos.length + photos.length > 5) {
+      return response.status(400).json({ error: "An event recap can contain at most five photos." });
+    }
+    const userId = String(user._id || user.id);
+    const expectedFolder = `futapulse/users/${userId}/event-recaps/${event.id}/`;
+    const normalizedPhotos = [];
+    for (const photo of photos) {
+      if (!photo || typeof photo !== "object" || Array.isArray(photo)
+        || !isOwnedCloudinaryImageUrl(photo.secure_url, userId, "event-recap", event.id)
+        || typeof photo.public_id !== "string" || !photo.public_id.startsWith(expectedFolder)
+        || photo.format !== "webp"
+        || !Number.isInteger(photo.width) || photo.width < 1 || photo.width > 1600
+        || !Number.isInteger(photo.height) || photo.height < 1 || photo.height > 1600) {
+        return response.status(400).json({ error: "A recap photo must be a compressed WebP uploaded to your event media folder." });
+      }
+      normalizedPhotos.push({
+        url: photo.secure_url,
+        width: photo.width,
+        height: photo.height,
+        format: "webp"
+      });
     }
     const recapPublishedAt = new Date().toISOString();
     const updated = {
       ...event,
-      recapPhotos: [
-        ...currentPhotos,
-        ...uploadedAssets.map((asset) => ({
-          url: asset.secure_url,
-          width: asset.width,
-          height: asset.height,
-          format: asset.format
-        }))
-      ],
+      recapPhotos: [...currentPhotos, ...normalizedPhotos],
       recapPublishedAt,
       updatedAt: new Date().toISOString()
     };
@@ -5467,27 +6377,11 @@ app.post("/api/events/:eventId/recap-photos", recapUploadRateLimit, (request, re
         console.error("Recap photos were saved, but the universal recap notification could not be queued.", error);
       }
     }
-    return response.status(201).json({ event: toPublicEvent(updated), uploadedCount: uploadedAssets.length });
+    return response.status(201).json({ event: toPublicEvent(updated), uploadedCount: normalizedPhotos.length });
   } catch (error) {
-    await Promise.all(uploadedAssets.filter((asset) => asset?.public_id).map(async (asset) => {
-      try {
-        await cloudinary.uploader.destroy(asset.public_id, { resource_type: "image" });
-      } catch (cleanupError) {
-        console.error("Unable to remove an unreferenced recap image after upload failure.", {
-          category: classifyCloudinaryError(cleanupError),
-          status: Number(cleanupError?.http_code || cleanupError?.statusCode || cleanupError?.status) || null
-        });
-      }
-    }));
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) return response.status(401).json({ error: "Session is no longer valid." });
-    const category = classifyCloudinaryError(error);
-    console.error("Event recap photo upload failed.", {
-      category,
-      status: Number(error?.http_code || error?.statusCode) || null
-    });
-    return response.status(category === "provider_unavailable" ? 503 : 502).json({
-      error: cloudinaryErrorMessage(error, "Photo")
-    });
+    console.error("Event recap photo registration failed.", error);
+    return response.status(500).json({ error: "Unable to publish these recap photos right now." });
   }
 });
 
@@ -5687,7 +6581,7 @@ app.post("/api/events/:eventId/register", eventInteractionRateLimit, async (requ
     if (!isWithinEventDisplayWindow(event)) {
       return response.status(409).json({ error: "Registration is closed because this event has ended." });
     }
-    if (!event.requiresCustomRegistration) {
+    if (!registrationIsRequired(event)) {
       return response.status(409).json({ error: "This event does not require custom registration." });
     }
     const validatedAnswers = validateRegistrationAnswers(event.registrationFields || [], request.body?.answers);
@@ -5822,18 +6716,65 @@ app.get("/api/events/:eventId/registrations", async (request, response) => {
     if (String(event.createdByUserId || "") !== String(user._id || user.id)) {
       return response.status(403).json({ error: "Only the event organizer can view attendee registrations." });
     }
-    let registrations;
+    const rawLimit = request.query.limit === undefined ? "50" : String(request.query.limit);
+    if (!/^\d{1,3}$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 100) {
+      return response.status(400).json({ error: "Registration page limit must be a whole number between 1 and 100." });
+    }
+    const cursor = request.query.cursor === undefined ? null : parseRegistrationCursor(String(request.query.cursor));
+    if (request.query.cursor !== undefined && !cursor) {
+      return response.status(400).json({ error: "Registration page cursor is invalid. Refresh and try again." });
+    }
+    if (cursor && isMongoConnected() && !mongoose.isValidObjectId(cursor.id)) {
+      return response.status(400).json({ error: "Registration page cursor is invalid. Refresh and try again." });
+    }
+    const limit = Number(rawLimit);
+    let rows;
     if (isMongoConnected()) {
       const eventDocument = await EventRecord.findOne({ eventId }).select("_id").lean().exec();
       if (!eventDocument) return response.status(404).json({ error: "Event not found." });
-      const records = await EventRegistration.find({ eventId: eventDocument._id })
-        .populate({ path: "userId", select: "username profile" })
-        .sort({ createdAt: 1 })
+      const filter = { eventId: eventDocument._id };
+      if (cursor) {
+        filter.$or = [
+          { createdAt: { $lt: cursor.createdAt } },
+          { createdAt: cursor.createdAt, _id: { $lt: new mongoose.Types.ObjectId(cursor.id) } }
+        ];
+      }
+      rows = await EventRegistration.find(filter)
+        .select("userId answers createdAt")
+        .populate({ path: "userId", select: "username profile.name profile.faculty profile.level" })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(limit + 1)
         .lean()
         .exec();
-      registrations = records.map((item) => ({
+    } else {
+      const database = readDatabase();
+      const usersById = new Map((database.users || []).map((item) => [String(item.id), item]));
+      rows = (database.eventRegistrations || [])
+        .filter((item) => String(item.eventId) === eventId)
+        .filter((item) => !cursor
+          || new Date(item.createdAt).getTime() < cursor.createdAt.getTime()
+          || new Date(item.createdAt).getTime() === cursor.createdAt.getTime()
+            && String(item.id).localeCompare(cursor.id) < 0)
+        .sort((first, second) => new Date(second.createdAt).getTime() - new Date(first.createdAt).getTime()
+          || String(second.id).localeCompare(String(first.id)))
+        .slice(0, limit + 1)
+        .map((item) => {
+          const attendee = usersById.get(String(item.userId));
+          return {
+            ...item,
+            userId: attendee ? {
+              _id: attendee.id,
+              username: attendee.username,
+              profile: attendee.profile || {}
+            } : null
+          };
+        });
+    }
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const registrations = pageRows.map((item) => ({
         user: item.userId ? {
-          id: String(item.userId._id),
+          id: String(item.userId._id || item.userId.id),
           username: item.userId.username,
           name: item.userId.profile?.name || item.userId.username,
           faculty: item.userId.profile?.faculty || "",
@@ -5842,28 +6783,13 @@ app.get("/api/events/:eventId/registrations", async (request, response) => {
         answers: item.answers,
         createdAt: new Date(item.createdAt).toISOString()
       }));
-    } else {
-      const database = readDatabase();
-      const usersById = new Map((database.users || []).map((item) => [String(item.id), item]));
-      registrations = (database.eventRegistrations || [])
-        .filter((item) => String(item.eventId) === eventId)
-        .sort((first, second) => new Date(first.createdAt) - new Date(second.createdAt))
-        .map((item) => {
-          const attendee = usersById.get(String(item.userId));
-          return {
-            user: attendee ? {
-              id: String(attendee.id),
-              username: attendee.username,
-              name: attendee.profile?.name || attendee.username,
-              faculty: attendee.profile?.faculty || "",
-              level: attendee.profile?.level || ""
-            } : null,
-            answers: item.answers,
-            createdAt: new Date(item.createdAt).toISOString()
-          };
-        });
-    }
-    return response.json({ registrations });
+    response.set("Cache-Control", "private, no-store");
+    return response.json({
+      registrations,
+      registrationFields: Array.isArray(event.registrationFields) ? event.registrationFields : [],
+      hasMore,
+      nextCursor: hasMore && pageRows.length ? encodeRegistrationCursor(pageRows[pageRows.length - 1]) : null
+    });
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
       return response.status(401).json({ error: "Your session is no longer valid. Sign in again." });
@@ -5907,7 +6833,7 @@ app.patch("/api/events/:eventId/engagement", eventInteractionRateLimit, async (r
       && (!["Published", "Live"].includes(event.status) || !isWithinEventDisplayWindow(event))) {
       return response.status(409).json({ error: "Attendance can no longer be changed because this event has ended." });
     }
-    if (type === "rsvp" && enabled && event.requiresCustomRegistration) {
+    if (type === "rsvp" && enabled && registrationIsRequired(event)) {
       return response.status(409).json({
         code: "CUSTOM_REGISTRATION_REQUIRED",
         error: "Complete this event's custom registration form before confirming attendance."
@@ -5979,7 +6905,7 @@ app.patch("/api/events/:eventId/engagement", eventInteractionRateLimit, async (r
     && (!["Published", "Live"].includes(event.status) || !isWithinEventDisplayWindow(event))) {
     return response.status(409).json({ error: "Attendance can no longer be changed because this event has ended." });
   }
-  if (type === "rsvp" && enabled && event.requiresCustomRegistration) {
+  if (type === "rsvp" && enabled && registrationIsRequired(event)) {
     return response.status(409).json({
       code: "CUSTOM_REGISTRATION_REQUIRED",
       error: "Complete this event's custom registration form before confirming attendance."
@@ -6130,7 +7056,15 @@ app.get("/api/events/:eventId", async (request, response) => {
       return response.status(404).json({ error: "This event is no longer available." });
     }
     const [decoratedEvent] = await decorateEventsWithCurrentOrganizers([event], isMongoConnected() ? { users: [], events: [] } : readDatabase());
-    return response.json({ event: toPublicEvent(decoratedEvent, viewerId) });
+    const chatSummaries = await getEventChatSummaries([String(event.id)]);
+    response.set("Cache-Control", "private, max-age=0, must-revalidate");
+    response.vary("Authorization");
+    return response.json({
+      event: {
+        ...toPublicEvent(decoratedEvent, viewerId),
+        discussionSummary: chatSummaries.get(String(event.id))
+      }
+    });
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) return response.status(401).json({ error: "Session is no longer valid." });
     console.error("Event link request failed.", error);
@@ -6535,6 +7469,65 @@ async function startServer() {
     realtimeServer.on("connection", (socket) => {
       socket.join(`user:${socket.data.userId}`);
       socket.data.notificationForeground = false;
+      socket.on("event-chat:join", async (payload, acknowledge) => {
+        const reply = typeof acknowledge === "function" ? acknowledge : () => {};
+        const eventId = typeof payload?.eventId === "string" ? payload.eventId.trim() : "";
+        if (!eventId || eventId.length > 160) return reply({ ok: false, error: "This event discussion is unavailable." });
+        try {
+          const event = await findStoredEvent(eventId);
+          if (!event || !["Published", "Live"].includes(event.status)) {
+            return reply({ ok: false, error: "This event discussion is unavailable." });
+          }
+          if (socket.data.eventChatRoom) socket.leave(socket.data.eventChatRoom);
+          socket.data.eventChatRoom = `event-chat:${eventId}`;
+          socket.join(socket.data.eventChatRoom);
+          return reply({ ok: true });
+        } catch (error) {
+          console.error("Event chat socket subscription failed.", error);
+          return reply({ ok: false, error: "Unable to connect to this event discussion." });
+        }
+      });
+      const leaveEventChat = () => {
+        if (!socket.data.eventChatRoom) return;
+        socket.leave(socket.data.eventChatRoom);
+        delete socket.data.eventChatRoom;
+      };
+      socket.on("event-chat:leave", leaveEventChat);
+      socket.on("leave_event_chat", leaveEventChat);
+      socket.on("event-chat:watch", async (payload, acknowledge) => {
+        const reply = typeof acknowledge === "function" ? acknowledge : () => {};
+        const requestedIds = Array.isArray(payload?.eventIds)
+          ? [...new Set(payload.eventIds.filter((eventId) => typeof eventId === "string" && eventId.length <= 160))]
+            .slice(0, 100)
+          : [];
+        try {
+          let eligibleIds = [];
+          if (requestedIds.length && isMongoConnected()) {
+            const actions = await EngagementAction.find({
+              eventId: { $in: requestedIds },
+              userId: socket.data.userId,
+              type: { $in: ["rsvp", "reminder"] }
+            }).select("eventId").lean().exec();
+            eligibleIds = actions.map((action) => String(action.eventId));
+          } else if (requestedIds.length) {
+            eligibleIds = (readDatabase().engagementActions || [])
+              .filter((action) => requestedIds.includes(String(action.eventId))
+                && String(action.userId) === socket.data.userId
+                && ["rsvp", "reminder"].includes(action.type))
+              .map((action) => String(action.eventId));
+          }
+          const nextRooms = new Set(eligibleIds.map((eventId) => `event-chat-watch:${eventId}`));
+          for (const room of socket.data.eventChatWatchRooms || []) {
+            if (!nextRooms.has(room)) socket.leave(room);
+          }
+          for (const room of nextRooms) socket.join(room);
+          socket.data.eventChatWatchRooms = [...nextRooms];
+          return reply({ ok: true });
+        } catch (error) {
+          console.error("Event chat summary subscription failed.", error);
+          return reply({ ok: false, error: "Unable to subscribe to event discussion updates." });
+        }
+      });
       socket.on("notification-visibility", (visible) => {
         socket.data.notificationForeground = visible === true;
       });
@@ -6576,7 +7569,7 @@ async function startServer() {
     .then(async () => {
       await Promise.all([
         User.init(), EmailChallenge.init(), EventRecord.init(), EventRegistration.init(), EngagementAction.init(), EventReport.init(),
-        EventView.init(), RecapPromptDismissal.init(),
+        EventView.init(), EventChatMessage.init(), EventChatReaction.init(), EventChatState.init(), RecapPromptDismissal.init(),
         PushDevice.init(), NotificationJob.init(), NotificationOutbox.init(), NotificationDeadLetter.init(),
         ApiRateLimitBucket.init()
       ]);
@@ -6599,7 +7592,7 @@ if (require.main === module) {
 module.exports = {
   app,
   startServer,
-  models: { User, EmailChallenge, EventRecord, EventRegistration, EngagementAction, EventReport, EventView, RecapPromptDismissal, PushDevice, NotificationJob, NotificationOutbox, NotificationDeadLetter, ApiRateLimitBucket },
+  models: { User, EmailChallenge, EventRecord, EventRegistration, EngagementAction, EventReport, EventView, EventChatMessage, EventChatReaction, EventChatState, RecapPromptDismissal, PushDevice, NotificationJob, NotificationOutbox, NotificationDeadLetter, ApiRateLimitBucket },
   buildFacultyTurnoutBreakdown,
   buildRsvpReminderSchedule,
   buildCriticalEventUpdateDetails,
